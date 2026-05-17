@@ -204,7 +204,7 @@ impl TyrIrqTrait for MmuIrq {
         let fault_bits = status & raw_status & self.fault_mask.get();
         for (as_idx, fault) in (0..MAX_AS).zip(faults.iter_mut()) {
             if fault_bits & (1u32 << as_idx) != 0 {
-                *fault = FaultRegs::read(io, as_idx);
+                *fault = FaultRegs::read(io, as_idx, &as_manager);
             }
         }
         io.write_reg(mmu_control::IRQ_CLEAR::from_raw(fault_bits));
@@ -226,7 +226,7 @@ impl TyrIrqTrait for MmuIrq {
         }
         drop(as_manager);
 
-        decode_faults(&faults);
+        decode_faults(&faults, tdev);
 
         if mcu_vm_fault {
             tdev.reset.schedule();
