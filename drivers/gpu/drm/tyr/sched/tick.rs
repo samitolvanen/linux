@@ -1540,6 +1540,9 @@ impl<'a> Tick<'a> {
         }
         // A runtime suspend would find the waiting group and resume at once.
         if decision.all_idle && !self.sched.scratch.as_budget.vm_updating {
+            if self.sched.pm_ref.is_some() {
+                trace::pm_usage(trace::PmUsageEvent::Release, false);
+            }
             self.sched.pm_ref = None;
         } else if self.sched.pm_ref.is_none() {
             self.sched.pm_ref = data.sched_pm_get();
