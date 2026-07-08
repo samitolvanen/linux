@@ -197,6 +197,7 @@ fn resume(dev: &platform::Device<Bound>, slot: Option<&DevfreqSlot>) -> Result {
     let pending_reset = tdev.reset.claim_pending();
     if pending_reset {
         tdev.reset.begin_restart();
+        dev_info!(bound, "debug: completing latched GPU reset on resume\n");
     }
 
     let hw = if pending_reset || tdev.fw.needs_reload() {
@@ -223,6 +224,10 @@ fn resume(dev: &platform::Device<Bound>, slot: Option<&DevfreqSlot>) -> Result {
     // A request recorded during the reboot arrived after the earlier
     // claim, so no worker will pick it up. Complete it before the rebind.
     if tdev.reset.claim_pending() {
+        dev_info!(
+            bound,
+            "debug: completing GPU reset latched during firmware reboot\n"
+        );
         let reset_res = if tdev.is_unusable() {
             tdev.reset.complete_claimed();
             Ok(())
