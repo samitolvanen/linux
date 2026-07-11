@@ -137,6 +137,20 @@ pub trait DriverObject: Sync + Send + Sized + 'static {
     /// Close a handle to an existing object, associated with a File.
     fn close(_obj: &DriverAllocImpl<Self>, _file: &DriverFile<Self>) {}
 
+    /// Notifies the driver that the object is about to be freed.
+    ///
+    /// Called from the free path once the last reference drops and before any
+    /// backing storage is released. Only the inner driver data is borrowed
+    /// because the outer GEM object's reference count is already zero and must
+    /// not be incremented. The core still performs the free. This is only a
+    /// notification.
+    ///
+    /// This can run before the device finishes registering (for example on a
+    /// probe error path) or after the device has been unregistered and its
+    /// registration data has been dropped, so the `Registered` typestate must
+    /// not be assumed.
+    fn free(&self) {}
+
     /// Report the state of the object for fdinfo memory accounting.
     ///
     /// Called by `drm_show_memory_stats` while holding `file->table_lock`, a
@@ -458,6 +472,11 @@ impl<T: DriverObject, Ctx: DeviceContext> Object<T, Ctx> {
 
         // SAFETY: All of our objects are of type `Object<T>`.
         let this = unsafe { crate::container_of!(ptr, Self, obj) };
+
+        if T::HAS_FREE {
+            // SAFETY: `this` is valid and `data` has not been dropped yet.
+            unsafe { (*this).data.free() };
+        }
 
         // SAFETY: The C code only ever calls this callback with a valid pointer to a `struct
         // drm_gem_object`.

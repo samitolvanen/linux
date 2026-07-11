@@ -208,6 +208,11 @@ impl<T: DriverObject> Object<T> {
         //   `Object<T>`
         let this = unsafe { container_of!(Opaque::cast_from(base), Self, obj) }.cast_mut();
 
+        if T::HAS_FREE {
+            // SAFETY: `this` is valid and neither `sgt_res` nor `inner` has dropped yet.
+            unsafe { (*this).inner.free() };
+        }
+
         // We need to drop `sgt_res` first, since doing so requires that the GEM object is still
         // alive.
         // SAFETY:
