@@ -22,6 +22,12 @@ use kernel::{
     },
 };
 
+#[cfg(CONFIG_DEBUG_FS)]
+use kernel::sync::atomic::{
+    Atomic,
+    Relaxed, //
+};
+
 #[pin_data]
 struct RangeAllocInner {
     #[pin]
@@ -29,6 +35,10 @@ struct RangeAllocInner {
     #[pin]
     lock: Mutex<()>,
     range: Range<u64>,
+    /// Bytes currently handed out, for debug occupancy reporting.
+    /// Updated under `lock`; read without it.
+    #[cfg(CONFIG_DEBUG_FS)]
+    used: Atomic<usize>,
 }
 
 // SAFETY: `RangeAllocInner` can be sent between threads because all access to
@@ -68,6 +78,8 @@ impl RangeAlloc {
                 maple <- MapleTreeAlloc::new(),
                 lock <- new_mutex!(()),
                 range: start..end,
+                #[cfg(CONFIG_DEBUG_FS)]
+                used: Atomic::new(0),
             }),
             gfp,
         )?;
@@ -81,6 +93,8 @@ impl RangeAlloc {
         let _guard = self.inner.lock.lock();
         let offset = self.inner.alloc_aligned(size, align, gfp)?;
 
+        #[cfg(CONFIG_DEBUG_FS)]
+        self.inner.used.add(size, Relaxed);
         Ok(LiveRange {
             inner: self.inner.clone(),
             offset,
@@ -110,12 +124,25 @@ impl RangeAlloc {
                 .insert_range(start as usize..end as usize, (), gfp)?;
         }
 
+        let size = (end - start) as usize;
+        #[cfg(CONFIG_DEBUG_FS)]
+        self.inner.used.add(size, Relaxed);
         Ok(LiveRange {
             inner: self.inner.clone(),
             offset: start,
-            size: (end - start) as usize,
+            size,
             leaked: false,
         })
+    }
+
+    /// Bytes currently handed out and the size of the managed window,
+    /// for debug occupancy reporting. Reservations count the same as
+    /// allocations.
+    #[cfg(CONFIG_DEBUG_FS)]
+    pub(crate) fn occupancy(&self) -> (u64, u64) {
+        let used = self.inner.used.load(Relaxed) as u64;
+        let total = self.inner.range.end - self.inner.range.start;
+        (used, total)
     }
 }
 
@@ -225,6 +252,8 @@ impl Drop for LiveRange {
         if let Some(range) = self.inner.maple_range(self.start(), self.end()) {
             self.inner.maple.erase(range.start);
         }
+        #[cfg(CONFIG_DEBUG_FS)]
+        self.inner.used.fetch_sub(self.size, Relaxed);
     }
 
     #[cfg(target_pointer_width = "64")]
@@ -235,5 +264,7 @@ impl Drop for LiveRange {
 
         let _guard = self.inner.lock.lock();
         self.inner.maple.erase(self.offset as usize);
+        #[cfg(CONFIG_DEBUG_FS)]
+        self.inner.used.fetch_sub(self.size, Relaxed);
     }
 }
