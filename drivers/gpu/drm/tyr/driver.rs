@@ -764,9 +764,11 @@ impl TyrDrmDeviceData {
     /// before writing to the firmware. Both can still queue a fresh
     /// tick after this returns, so callers gate the tick first.
     pub(crate) fn drain_sched_work(&self) {
+        trace::pm_hw(trace::PmHwStep::DrainWorkBegin, 0);
         self.flush_tick();
         let _ =
             workqueue::flush_work::<TyrDrmDevice, TyrDrmDeviceData, { work_id::SYNC_UPD }>(self);
+        trace::pm_hw(trace::PmHwStep::DrainWorkEnd, 0);
     }
 
     /// Re-arms the scheduler tick `delay` jiffies from now.
