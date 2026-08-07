@@ -25,6 +25,7 @@ use crate::{
         mmu_control::mmu_as_control,
         MAX_AS, //
     },
+    sched::Scheduler,
     trace, //
 };
 
@@ -243,7 +244,9 @@ pub(super) fn report_decoded_faults(
     fault_bits: u32,
     faults: &[DecodedFault; MAX_AS],
 ) {
-    if !trace::mmu_fault_enabled() {
+    let trace_fault = trace::mmu_fault_enabled();
+    let dump_heap = trace::heap_event_dump_enabled();
+    if !trace_fault && !dump_heap {
         return;
     }
 
@@ -252,30 +255,41 @@ pub(super) fn report_decoded_faults(
             continue;
         }
 
-        let exception_type = fault.fault_status_raw & 0xff;
-        let access_type = (fault.fault_status_raw >> 8) & 0x3;
-        let source_id = fault.fault_status_raw >> 16;
-        let snapshot = if fault.csg_id == u32::MAX {
-            CsRingbufSnapshot::EMPTY
-        } else {
-            read_cs_ringbuf_ptrs(tdev, fault.csg_id as usize, fault.group_uid)
-        };
+        if trace_fault {
+            let exception_type = fault.fault_status_raw & 0xff;
+            let access_type = (fault.fault_status_raw >> 8) & 0x3;
+            let source_id = fault.fault_status_raw >> 16;
+            let snapshot = if fault.csg_id == u32::MAX {
+                CsRingbufSnapshot::EMPTY
+            } else {
+                read_cs_ringbuf_ptrs(tdev, fault.csg_id as usize, fault.group_uid)
+            };
 
-        trace::mmu_fault(
-            as_index as u32,
-            fault.addr,
-            fault.fault_status_raw,
-            exception_type,
-            access_type,
-            source_id,
-            fault.group_id,
-            fault.group_uid,
-            fault.csg_id,
-            snapshot.cs0_insert,
-            snapshot.cs0_extract,
-            snapshot.cs1_insert,
-            snapshot.cs1_extract,
-            snapshot.ringbuf_words,
-        );
+            trace::mmu_fault(
+                as_index as u32,
+                fault.addr,
+                fault.fault_status_raw,
+                exception_type,
+                access_type,
+                source_id,
+                fault.group_id,
+                fault.group_uid,
+                fault.csg_id,
+                snapshot.cs0_insert,
+                snapshot.cs0_extract,
+                snapshot.cs1_insert,
+                snapshot.cs1_extract,
+                snapshot.ringbuf_words,
+            );
+        }
+
+        if dump_heap && fault.csg_id != u32::MAX {
+            Scheduler::dump_heap_for_csg(
+                tdev,
+                fault.csg_id as usize,
+                fault.group_uid,
+                trace::HeapDumpTrigger::MmuFault,
+            );
+        }
     }
 }
