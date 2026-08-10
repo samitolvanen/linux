@@ -26,7 +26,8 @@ use crate::{
         MAX_AS, //
     },
     sched::Scheduler,
-    trace, //
+    trace,
+    vm::VaClass, //
 };
 
 const EXCEPTION_MAP: &[(u32, &CStr)] = &[
@@ -176,6 +177,45 @@ fn read_cs_ringbuf_ptrs(tdev: &TyrDrmDevice, csg_id: usize, group_uid: u64) -> C
     }
 }
 
+/// Reports where `addr` sits in the mapping tree of the VM used by the
+/// group bound to the faulting AS slot.
+fn report_fault_va(tdev: &TyrDrmDevice, csg_id: u32, group_uid: u64, addr: u64) {
+    if csg_id == u32::MAX {
+        pr_info!("fault VA 0x{:016X}: no group bound, VM unknown\n", addr);
+        return;
+    }
+
+    let Some(vm) = Scheduler::vm_for_csg(tdev, csg_id as usize, group_uid) else {
+        pr_info!("fault VA 0x{:016X}: group gone, VM unknown\n", addr);
+        return;
+    };
+
+    match vm.try_classify_va(addr) {
+        Err(()) => pr_info!("fault VA 0x{:016X}: gpuvm busy, not classified\n", addr),
+        Ok(VaClass::Mapped { map, bo_offset }) => pr_err!(
+            "fault VA 0x{:016X} is mapped: mapping 0x{:016X} size 0x{:X}, \
+                BO base 0x{:016X} size 0x{:X} offset 0x{:X}\n",
+            addr,
+            map.va,
+            map.size,
+            map.bo_va_base,
+            map.bo_size,
+            bo_offset,
+        ),
+        Ok(VaClass::Unmapped { below, above }) => {
+            pr_info!("fault VA 0x{:016X} is not mapped\n", addr);
+            match below {
+                Some(m) => pr_info!("  nearest below: 0x{:016X} size 0x{:X}\n", m.va, m.size),
+                None => pr_info!("  nearest below: none\n"),
+            }
+            match above {
+                Some(m) => pr_info!("  nearest above: 0x{:016X} size 0x{:X}\n", m.va, m.size),
+                None => pr_info!("  nearest above: none\n"),
+            }
+        }
+    }
+}
+
 pub(super) fn decode_faults(
     tdev: &TyrDrmDevice,
     status: u32,
@@ -234,7 +274,8 @@ pub(super) fn decode_faults(
     Ok(())
 }
 
-/// Runs post-lock fault tracepoints for every slot set in `fault_bits`.
+/// Runs post-lock fault tracepoints and diagnostics for every slot set in
+/// `fault_bits`.
 ///
 /// Called by `MmuIrq::handle` after releasing `as_manager` so diagnostic
 /// snapshots never take locks ahead of `unhandled_fault` and `disable_vm`.
@@ -246,9 +287,6 @@ pub(super) fn report_decoded_faults(
 ) {
     let trace_fault = trace::mmu_fault_enabled();
     let dump_heap = trace::heap_event_dump_enabled();
-    if !trace_fault && !dump_heap {
-        return;
-    }
 
     for (as_index, fault) in faults.iter().enumerate() {
         if fault_bits & (1u32 << as_index) == 0 {
@@ -291,5 +329,7 @@ pub(super) fn report_decoded_faults(
                 trace::HeapDumpTrigger::MmuFault,
             );
         }
+
+        report_fault_va(tdev, fault.csg_id, fault.group_uid, fault.addr);
     }
 }
