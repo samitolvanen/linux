@@ -327,7 +327,7 @@ pub(super) fn report_decoded_faults(
     faults: &[DecodedFault; MAX_AS],
 ) {
     let trace_fault = trace::mmu_fault_enabled();
-    let dump_heap = trace::heap_event_dump_enabled();
+    let dump_heap = trace::heap_event_enabled();
 
     for (as_index, fault) in faults.iter().enumerate() {
         if fault_bits & (1u32 << as_index) == 0 {
