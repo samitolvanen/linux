@@ -909,6 +909,8 @@ impl platform::Driver for TyrPlatformDriver {
                 Err(e) => return Err(e),
             }
 
+            pm::attach_domains(pdev.as_ref(), pm::DomainAttachFlags::DEV_LINK_ON)?;
+
             let mut clks = Clocks {
                 core: core_clk,
                 stacks: stacks_clk,
