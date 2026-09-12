@@ -79,6 +79,7 @@ use crate::{
         deps,
         group, //
     },
+    trace,
     vm::{
         self,
         VmFlag,
@@ -819,9 +820,44 @@ impl TyrDrmFileData {
 
         let mut awake = None;
 
+        let vm_id = vm.handle();
+        if trace::vm_bind_ioctl_entry_enabled() {
+            trace::vm_bind_ioctl_entry(
+                vm_id,
+                trace::VmBindIoctlKind::Sync,
+                vmbind.ops.count,
+                vm.count_inflight_bookkeep_fences(),
+            );
+        }
         for (i, item) in ops.enumerate() {
+            let raw = match item {
+                Ok(raw) => raw,
+                Err(e) => {
+                    vmbind.ops.count = i as u32;
+                    return Err(e);
+                }
+            };
+            let va = raw.0.va;
+            let size = raw.0.size;
+            trace::mmu_bind_start(vm_id, va, size);
+            if trace::vm_bind_op_sync_enabled() {
+                let type_mask = uapi::drm_panthor_vm_bind_op_flags_DRM_PANTHOR_VM_BIND_OP_TYPE_MASK;
+                let op_kind = ((raw.0.flags as i32 & type_mask) >> 28) as u32;
+                let bo_id = if raw.0.flags as i32 & type_mask
+                    == uapi::drm_panthor_vm_bind_op_flags_DRM_PANTHOR_VM_BIND_OP_TYPE_MAP
+                {
+                    gem::lookup_handle(file, raw.0.bo_handle)
+                        .map(|bo| gem::debug_id(&bo))
+                        .unwrap_or(0)
+                } else {
+                    vm.get_bo_for_va(va)
+                        .map(|(bo, _)| gem::debug_id(&bo))
+                        .unwrap_or(0)
+                };
+                trace::vm_bind_op_sync(vm_id, op_kind, va, size, 0, 0, bo_id);
+            }
+
             let res: Result = (|| {
-                let raw = item?;
                 let parsed = ParsedBindOp::parse(raw, BindMode::Sync, file, &vm)?;
 
                 match parsed.kind {
@@ -858,6 +894,12 @@ impl TyrDrmFileData {
                 }
             })();
 
+            let errno = match &res {
+                Ok(()) => 0,
+                Err(e) => e.to_errno(),
+            };
+            trace::mmu_bind_done(vm_id, va, size, errno);
+
             if let Err(e) = res {
                 vmbind.ops.count = i as u32;
                 return Err(e);
@@ -888,16 +930,35 @@ impl TyrDrmFileData {
             return Err(EINVAL);
         }
 
+        let vm_id = vm.handle();
+        if trace::vm_bind_ioctl_entry_enabled() {
+            trace::vm_bind_ioctl_entry(
+                vm_id,
+                trace::VmBindIoctlKind::Async,
+                vmbind.ops.count,
+                vm.count_inflight_bookkeep_fences(),
+            );
+        }
+
         // Validate every op before allocating job arrays or waking the GPU.
         // Grow lazily so an invalid op or inflated `count` fails without a
         // `count`-sized upfront allocation.
         let mut validated = KVVec::new();
         let mut has_vm_update = false;
-        for item in ops {
+        for (i, item) in ops.enumerate() {
             let raw = item?;
-            let parsed = ParsedBindOp::parse(raw, BindMode::Async, file, &vm)?;
+            let va = raw.0.va;
+            let size = raw.0.size;
+            let type_mask = uapi::drm_panthor_vm_bind_op_flags_DRM_PANTHOR_VM_BIND_OP_TYPE_MASK;
+            let op_kind = ((raw.0.flags as i32 & type_mask) >> 28) as u32;
+            let parsed = ParsedBindOp::parse(raw, BindMode::Async, file, &vm).inspect_err(|e| {
+                let errno = e.to_errno();
+                pr_info!(
+                    "vm_bind_async vm={vm_id:#x} op[{i}] kind={op_kind} va={va:#x} size={size:#x} rejected: {errno}\n"
+                );
+            })?;
             has_vm_update |= parsed.has_vm_update();
-            validated.push(parsed, GFP_KERNEL | __GFP_NOWARN)?;
+            validated.push((parsed, op_kind, va, size), GFP_KERNEL | __GFP_NOWARN)?;
         }
 
         // Declared before `ctx` so it flushes after the uncommitted jobs drop.
@@ -909,12 +970,43 @@ impl TyrDrmFileData {
 
         let mut op_bos = KVVec::with_capacity(validated.len(), GFP_KERNEL | __GFP_NOWARN)?;
 
-        for parsed in validated {
-            let validated_bo = parsed.bo();
-            let (job, syncs) = parsed.into_job(reg_data.pdev.as_ref(), &vm)?;
+        for (i, (parsed, op_kind, va, size)) in validated.into_iter().enumerate() {
+            (|| -> Result {
+                let validated_bo = parsed.bo();
+                let (job, syncs) = parsed.into_job(reg_data.pdev.as_ref(), &vm)?;
+                if trace::vm_bind_op_enabled() {
+                    let n_waits = syncs.iter().filter(|s| s.is_wait()).count() as u32;
+                    let n_signals = syncs.iter().filter(|s| s.is_signal()).count() as u32;
+                    trace::vm_bind_op(vm_id, op_kind, va, size, n_waits, n_signals);
+                }
+                if trace::vm_bind_syncop_enabled() {
+                    for (syncop_index, sync) in syncs.iter().enumerate() {
+                        let kind = if sync.is_signal() {
+                            trace::VmBindSyncopKind::Signal
+                        } else {
+                            trace::VmBindSyncopKind::Wait
+                        };
+                        trace::vm_bind_syncop(
+                            vm_id,
+                            i as u32,
+                            syncop_index as u32,
+                            kind,
+                            sync.handle.handle(),
+                            sync.handle.timeline_value(),
+                        );
+                    }
+                }
 
-            ctx.add_job(job, Arc::new(syncs, GFP_KERNEL)?)?;
-            op_bos.push(validated_bo, GFP_KERNEL)?;
+                ctx.add_job(job, Arc::new(syncs, GFP_KERNEL)?)?;
+                op_bos.push(validated_bo, GFP_KERNEL)?;
+                Ok(())
+            })()
+            .inspect_err(|e| {
+                let errno = e.to_errno();
+                pr_info!(
+                    "vm_bind_async vm={vm_id:#x} op[{i}] kind={op_kind} va={va:#x} size={size:#x} rejected: {errno}\n"
+                );
+            })?;
         }
 
         ctx.collect_signal_ops()?;
@@ -1091,6 +1183,7 @@ impl TyrDrmFileData {
             return Err(ENODEV);
         }
 
+        trace::group_submit_entry(groupsubmit.group_handle, groupsubmit.queue_submits.count);
         file.inner()
             .group_pool()
             .submit_group(reg_data, groupsubmit, file)?;
@@ -1159,7 +1252,9 @@ impl TyrDrmFileData {
             None
         };
 
+        let has_label = label.is_some();
         bo.set_label(label);
+        trace::bo_set_label(gem::debug_id(&bo), has_label);
 
         Ok(0)
     }

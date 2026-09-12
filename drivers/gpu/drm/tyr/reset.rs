@@ -75,7 +75,8 @@ use crate::{
     irq::unquiesce,
     mmu,
     pwr,
-    sched::tick, //
+    sched::tick,
+    trace, //
 };
 
 pub(crate) mod hw_gate;
@@ -146,6 +147,17 @@ impl Drop for ClaimedReset<'_> {
                 .controller
                 .try_change_state(ResetState::InProgress, ResetState::Pending);
     }
+}
+
+/// What `Controller::record_request` did with a reset request.
+struct RequestRecord {
+    /// The reset path is open.
+    ready: bool,
+    /// A request is waiting for a worker to claim it.
+    pending: bool,
+    /// A reset already pending, or in progress before its hardware reset is
+    /// done, absorbed this request. Downstream-only debug aid.
+    coalesced: bool,
 }
 
 /// Internal reset orchestrator that owns the state and work item.
@@ -231,14 +243,18 @@ impl Controller {
     ///
     /// A request recorded before probe opens the reset path stays pending
     /// until `set_ready` enqueues a worker for it.
-    fn record_request(&self) -> bool {
+    fn record_request(&self) -> RequestRecord {
         let ready = self.ready.lock();
         // A request lands from Idle, or from Restarting as a request for
         // another reset. Restarting goes first, so a worker that finishes
         // between the two attempts cannot drop the request.
-        let _ = self.try_change_state(ResetState::Restarting, ResetState::InProgress)
+        let landed = self.try_change_state(ResetState::Restarting, ResetState::InProgress)
             || self.try_change_state(ResetState::Idle, ResetState::Pending);
-        *ready && self.state.load(Relaxed) == ResetState::Pending
+        RequestRecord {
+            ready: *ready,
+            pending: self.state.load(Relaxed) == ResetState::Pending,
+            coalesced: !landed,
+        }
     }
 
     /// Opens the reset path and returns whether a request is waiting.
@@ -339,6 +355,7 @@ impl Controller {
     /// If the pending reset cannot be claimed, the worker returns immediately.
     fn reset_work(self: &Arc<Self>) {
         let Some(tdev) = self.device() else {
+            trace::reset_worker(trace::ResetWorkerOutcome::NoDevice);
             self.consume_request();
             return;
         };
@@ -368,9 +385,15 @@ impl Controller {
         } else {
             self.claim_resumed()
         }) else {
+            trace::reset_worker(if active.is_some() {
+                trace::ResetWorkerOutcome::ClaimFailed
+            } else {
+                trace::ResetWorkerOutcome::PmInactive
+            });
             return;
         };
 
+        trace::reset_worker(trace::ResetWorkerOutcome::Run);
         dev_info!(self.pdev.as_ref(), "Starting GPU reset.\n");
 
         tdev.cancel_fw_ping();
@@ -395,6 +418,10 @@ impl Controller {
 
             reset_result
         });
+        trace::reset_cycle(
+            trace::ResetCyclePhase::End,
+            reset_result.as_ref().err().map_or(0, |e| e.to_errno()),
+        );
 
         // Let the next reset restart the tick, so no group binds before it.
         // Requeue only once in a row, so the tick, and with it the job
@@ -432,6 +459,7 @@ pub(crate) fn run_hw_reset(
 
     reg_data.fw.pre_reset(&reg_data.job_irq, io);
     mmu::pre_reset(reg_data, io);
+    trace::reset_cycle(trace::ResetCyclePhase::Quiesced, 0);
 
     // A span parked on the closed gate holds a VM op lock while it waits.
     // Taking an op lock here would deadlock against such a span, so this
@@ -441,6 +469,10 @@ pub(crate) fn run_hw_reset(
     let reset_result = tdev
         .hw_ops
         .reset(reg_data.pdev.as_ref(), io, tdev.coherency, tdev.soc_data);
+    trace::reset_cycle(
+        trace::ResetCyclePhase::SoftReset,
+        reset_result.as_ref().err().map_or(0, |e| e.to_errno()),
+    );
     if let Err(e) = &reset_result {
         dev_err!(reg_data.pdev, "GPU reset failed: {:?}\n", e);
     }
@@ -459,6 +491,10 @@ pub(crate) fn run_hw_reset(
     let reboot_result = reg_data
         .fw
         .post_reset(tdev, &reg_data.job_irq, core_clk_rate, io);
+    trace::reset_cycle(
+        trace::ResetCyclePhase::FwReboot,
+        reboot_result.as_ref().err().map_or(0, |e| e.to_errno()),
+    );
     if let Err(e) = &reboot_result {
         dev_err!(
             reg_data.pdev,
@@ -619,29 +655,53 @@ impl ResetHandle {
     /// reset queues one more reset, which absorbs new requests until it is done.
     pub(crate) fn schedule(&self) {
         let Some(tdev) = self.inner.controller.device() else {
+            trace::reset_schedule(trace::ResetScheduleOutcome::NoDevice);
             return;
         };
 
         // Record before the enqueue below so a worker already queued but not
         // yet started observes and claims the request. A duplicate enqueue is
         // rejected harmlessly.
-        if !self.inner.controller.record_request() {
-            // Either `set_ready` runs the request once probe is done, or a
-            // reset in progress absorbs it or queues it when it finishes.
+        let record = self.inner.controller.record_request();
+        if !record.ready {
+            // Probe is still bringing the device up, so `set_ready` runs the
+            // request once it is done.
+            return;
+        }
+
+        if !record.pending {
+            trace::reset_schedule(if record.coalesced {
+                trace::ResetScheduleOutcome::Coalesced
+            } else {
+                trace::ResetScheduleOutcome::Latched
+            });
             return;
         }
 
         let Some(_active) = tdev.pm_get_if_active() else {
             // While the device is marked resumed, queue the worker to claim the
             // request. Otherwise the resume in flight or the next one runs it.
-            if self.inner.controller.is_resumed() {
+            let queued = self.inner.controller.is_resumed();
+            if queued {
                 let _ = self.inner.wq.enqueue(self.inner.controller.clone());
             }
+            trace::reset_schedule(if record.coalesced {
+                trace::ResetScheduleOutcome::Coalesced
+            } else if queued {
+                trace::ResetScheduleOutcome::Queued
+            } else {
+                trace::ResetScheduleOutcome::Latched
+            });
             return;
         };
 
         // Queue a worker even when a request is already pending, since a
         // request recorded while the device was inactive has no worker.
         let _ = self.inner.wq.enqueue(self.inner.controller.clone());
+        trace::reset_schedule(if record.coalesced {
+            trace::ResetScheduleOutcome::Coalesced
+        } else {
+            trace::ResetScheduleOutcome::Queued
+        });
     }
 }

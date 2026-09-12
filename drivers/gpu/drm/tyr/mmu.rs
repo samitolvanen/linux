@@ -280,9 +280,12 @@ impl Mmu {
     /// Used on suspend so that firmware-written state (CSG suspend
     /// buffers) is in memory before the GPU loses power.
     pub(crate) fn flush_caches(&self) -> Result {
-        self.as_manager
-            .lock()
-            .gpu_flush_caches(FlushMode::Clean, FlushMode::Clean, FlushMode::None)
+        self.as_manager.lock().gpu_flush_caches(
+            MAX_AS,
+            FlushMode::Clean,
+            FlushMode::Clean,
+            FlushMode::None,
+        )
     }
 
     /// Flags the start of a VM update.

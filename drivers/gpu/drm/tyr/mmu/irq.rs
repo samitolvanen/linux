@@ -37,7 +37,11 @@ use crate::{
     },
     mmu::{
         address_space::AsSlotIdx,
-        faults::decode_faults, //
+        faults::{
+            decode_faults,
+            report_decoded_faults,
+            DecodedFault, //
+        }, //
     },
     regs::{
         mmu_control,
@@ -190,7 +194,8 @@ impl TyrIrqTrait for MmuIrq {
             return;
         }
 
-        let _ = decode_faults(tdev, fault_bits, io);
+        let mut faults = [DecodedFault::EMPTY; MAX_AS];
+        let _ = decode_faults(tdev, fault_bits, io, &mut faults);
         let mut mcu_vm_fault = false;
 
         // Flag the faulting AS slots and tear their MMU programming
@@ -200,7 +205,7 @@ impl TyrIrqTrait for MmuIrq {
         if let Some(guard) = tdev.registration_guard() {
             guard.registration_data_with(|reg_data| {
                 let mut as_manager = reg_data.mmu.as_manager.lock();
-                for as_idx in 0..MAX_AS {
+                for (as_idx, fault) in faults.iter_mut().enumerate() {
                     if fault_bits & (1u32 << as_idx) == 0 {
                         continue;
                     }
@@ -209,6 +214,10 @@ impl TyrIrqTrait for MmuIrq {
                     let Some(vm_as_data) = as_manager.slot_data(as_idx).cloned() else {
                         continue;
                     };
+                    let (group_id, group_uid, csg_id) = vm_as_data.bound_group();
+                    fault.group_id = group_id;
+                    fault.group_uid = group_uid;
+                    fault.csg_id = csg_id;
                     mcu_vm_fault |= core::ptr::eq(&*vm_as_data, reg_data.fw.vm_as_data());
                     vm_as_data.unhandled_fault.store(true, Relaxed);
                     if let Err(e) = as_manager.disable_vm(&vm_as_data) {
@@ -222,6 +231,8 @@ impl TyrIrqTrait for MmuIrq {
                 }
             });
         }
+
+        report_decoded_faults(tdev, fault_bits, &faults);
 
         if mcu_vm_fault {
             tdev.reset.schedule();

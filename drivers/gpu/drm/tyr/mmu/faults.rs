@@ -24,7 +24,8 @@ use crate::{
     regs::{
         mmu_control::mmu_as_control,
         MAX_AS, //
-    }, //
+    },
+    trace, //
 };
 
 const EXCEPTION_MAP: &[(u32, &CStr)] = &[
@@ -99,10 +100,90 @@ fn access_type_name(fault_status: u32) -> &'static str {
     }
 }
 
-pub(super) fn decode_faults(tdev: &TyrDrmDevice, status: u32, io: &IoMem<'_>) -> Result {
+/// Per-AS fault snapshot captured before and during the `as_manager` lock
+/// so post-lock diagnostics run without re-acquiring `as_manager`.
+#[derive(Copy, Clone)]
+pub(super) struct DecodedFault {
+    pub(super) addr: u64,
+    pub(super) group_id: u64,
+    pub(super) group_uid: u64,
+    pub(super) fault_status_raw: u32,
+    pub(super) csg_id: u32,
+}
+
+impl DecodedFault {
+    pub(super) const EMPTY: Self = Self {
+        addr: 0,
+        group_id: u64::MAX,
+        group_uid: u64::MAX,
+        fault_status_raw: 0,
+        csg_id: u32::MAX,
+    };
+}
+
+/// Snapshot of the kernel-visible ringbuffer state for both command
+/// streams of the group bound to a faulting AS slot, returned by
+/// [`read_cs_ringbuf_ptrs`].
+struct CsRingbufSnapshot {
+    cs0_insert: u64,
+    cs0_extract: u64,
+    cs1_insert: u64,
+    cs1_extract: u64,
+    /// Eight u64 ringbuffer words around `cs0_extract`, all zero when
+    /// no kernel mapping for the cs0 ringbuf was available. See
+    /// [`crate::sched::queue::Queue::ringbuf_window_around_extract`].
+    ringbuf_words: [u64; 8],
+}
+
+impl CsRingbufSnapshot {
+    const EMPTY: Self = Self {
+        cs0_insert: 0,
+        cs0_extract: 0,
+        cs1_insert: 0,
+        cs1_extract: 0,
+        ringbuf_words: [0u64; 8],
+    };
+}
+
+/// Returns the ringbuffer cursors and an EXTRACT-centered ringbuf
+/// snapshot for the group with `group_uid` currently bound to `csg_id`,
+/// or all zeros when the slot is unbound, recycled, or unreadable.
+fn read_cs_ringbuf_ptrs(tdev: &TyrDrmDevice, csg_id: usize, group_uid: u64) -> CsRingbufSnapshot {
+    let csg_slot_manager = tdev.csg_slot_manager.lock();
+    let Some(slot_data) = csg_slot_manager.slot_data(csg_id) else {
+        return CsRingbufSnapshot::EMPTY;
+    };
+    if slot_data.group().uid() != group_uid {
+        return CsRingbufSnapshot::EMPTY;
+    }
+    let queues = &slot_data.group().queues;
+    let cs0 = queues.first();
+    let (cs0_insert, cs0_extract) = cs0.and_then(|q| q.ringbuf_ptrs().ok()).unwrap_or((0, 0));
+    let (cs1_insert, cs1_extract) = queues
+        .get(1)
+        .and_then(|q| q.ringbuf_ptrs().ok())
+        .unwrap_or((0, 0));
+    let ringbuf_words = cs0
+        .map(|q| q.ringbuf_window_around_extract(cs0_extract))
+        .unwrap_or([0u64; 8]);
+    CsRingbufSnapshot {
+        cs0_insert,
+        cs0_extract,
+        cs1_insert,
+        cs1_extract,
+        ringbuf_words,
+    }
+}
+
+pub(super) fn decode_faults(
+    tdev: &TyrDrmDevice,
+    status: u32,
+    io: &IoMem<'_>,
+    out: &mut [DecodedFault; MAX_AS],
+) -> Result {
     let faulted = status | (status >> 16);
 
-    for as_index in 0..MAX_AS {
+    for (as_index, slot) in out.iter_mut().enumerate() {
         if faulted & (1u32 << as_index) == 0 {
             continue;
         }
@@ -115,6 +196,9 @@ pub(super) fn decode_faults(tdev: &TyrDrmDevice, status: u32, io: &IoMem<'_>) ->
         let addr_lo = io.read(fault_addr_lo_reg).into_raw();
         let addr_hi = io.read(fault_addr_hi_reg).into_raw();
         let addr = u64::from(addr_lo) | (u64::from(addr_hi) << 32);
+
+        slot.addr = addr;
+        slot.fault_status_raw = fault_status_raw;
 
         let exception_type = fault_status_raw & 0xff;
         let access_type = (fault_status_raw >> 8) & 0x3;
@@ -147,4 +231,51 @@ pub(super) fn decode_faults(tdev: &TyrDrmDevice, status: u32, io: &IoMem<'_>) ->
     }
 
     Ok(())
+}
+
+/// Runs post-lock fault tracepoints for every slot set in `fault_bits`.
+///
+/// Called by `MmuIrq::handle` after releasing `as_manager` so diagnostic
+/// snapshots never take locks ahead of `unhandled_fault` and `disable_vm`.
+#[inline(never)]
+pub(super) fn report_decoded_faults(
+    tdev: &TyrDrmDevice,
+    fault_bits: u32,
+    faults: &[DecodedFault; MAX_AS],
+) {
+    if !trace::mmu_fault_enabled() {
+        return;
+    }
+
+    for (as_index, fault) in faults.iter().enumerate() {
+        if fault_bits & (1u32 << as_index) == 0 {
+            continue;
+        }
+
+        let exception_type = fault.fault_status_raw & 0xff;
+        let access_type = (fault.fault_status_raw >> 8) & 0x3;
+        let source_id = fault.fault_status_raw >> 16;
+        let snapshot = if fault.csg_id == u32::MAX {
+            CsRingbufSnapshot::EMPTY
+        } else {
+            read_cs_ringbuf_ptrs(tdev, fault.csg_id as usize, fault.group_uid)
+        };
+
+        trace::mmu_fault(
+            as_index as u32,
+            fault.addr,
+            fault.fault_status_raw,
+            exception_type,
+            access_type,
+            source_id,
+            fault.group_id,
+            fault.group_uid,
+            fault.csg_id,
+            snapshot.cs0_insert,
+            snapshot.cs0_extract,
+            snapshot.cs1_insert,
+            snapshot.cs1_extract,
+            snapshot.ringbuf_words,
+        );
+    }
 }
