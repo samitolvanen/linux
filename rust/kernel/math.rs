@@ -4,6 +4,8 @@
 //!
 //! C header: [`include/linux/math64.h`](srctree/include/linux/math64.h).
 
+use core::num::NonZero;
+
 /// Divides a [`u64`] dividend by a [`u64`] divisor, rounding down.
 ///
 /// On 32-bit architectures, `/` on [`u64`] needs a function that the kernel does
@@ -69,5 +71,43 @@ pub fn div64_u64_round_up(dividend: u64, divisor: u64) -> u64 {
     } else {
         // A non-zero remainder means `divisor >= 2`, so this does not overflow.
         quotient + 1
+    }
+}
+
+/// Divides a [`u64`] dividend by a [`u32`] divisor, returning the quotient and
+/// the remainder.
+///
+/// # Examples
+///
+/// ```
+/// use core::num::NonZero;
+/// use kernel::math::div_u64_rem;
+///
+/// let (quot, rem) = div_u64_rem(1_500_000_000, NonZero::new(1_000_000_000).unwrap());
+/// assert_eq!((quot, rem), (1, 500_000_000));
+///
+/// let (quot, rem) = div_u64_rem(u64::MAX, NonZero::new(u32::MAX).unwrap());
+/// assert_eq!((quot, rem), (u64::from(u32::MAX) + 2, 0));
+/// ```
+#[inline]
+pub fn div_u64_rem(dividend: u64, divisor: NonZero<u32>) -> (u64, u32) {
+    #[cfg(CONFIG_64BIT)]
+    {
+        let divisor = NonZero::<u64>::from(divisor);
+        let rem = dividend % divisor;
+
+        // The remainder is less than `divisor`, so the conversion cannot fail.
+        (dividend / divisor, u32::try_from(rem).unwrap_or(u32::MAX))
+    }
+
+    #[cfg(not(CONFIG_64BIT))]
+    {
+        let mut rem = 0;
+
+        // SAFETY: The divisor is non-zero, as `div_u64_rem()` requires, and `rem`
+        // points to a live `u32`.
+        let quot = unsafe { bindings::div_u64_rem(dividend, divisor.get(), &mut rem) };
+
+        (quot, rem)
     }
 }
