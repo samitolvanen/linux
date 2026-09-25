@@ -737,8 +737,9 @@ impl TyrDrmFileData {
             let op_kind = ((op.0.flags as i32 & type_mask) >> 28) as u32;
             let (va, size) = (op.0.va, op.0.size);
             let op = op.validate_async(file, &vm).inspect_err(|e| {
+                let errno = e.to_errno();
                 pr_info!(
-                    "vm_bind_async vm={vm_id:#x} op[{i}] kind={op_kind} va={va:#x} size={size:#x} rejected: {e:?}\n"
+                    "vm_bind_async vm={vm_id:#x} op[{i}] kind={op_kind} va={va:#x} size={size:#x} rejected: {errno}\n"
                 );
             })?;
             has_vm_update |= op.has_vm_update();
@@ -782,8 +783,9 @@ impl TyrDrmFileData {
                 Ok(())
             })()
             .inspect_err(|e| {
+                let errno = e.to_errno();
                 pr_info!(
-                    "vm_bind_async vm={vm_id:#x} op[{i}] kind={op_kind} va={va:#x} size={size:#x} rejected: {e:?}\n"
+                    "vm_bind_async vm={vm_id:#x} op[{i}] kind={op_kind} va={va:#x} size={size:#x} rejected: {errno}\n"
                 );
             })?;
         }
