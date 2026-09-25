@@ -723,7 +723,7 @@ impl TyrDrmFileData {
             let (va, size) = (op.0.va, op.0.size);
             let op = op.validate_async(file, &vm).inspect_err(|e| {
                 pr_info!(
-                    "vm_bind_async vm={vm_id:#x} op[{i}] kind={op_kind} va={va:#x} size={size:#x} failed: {e:?}\n"
+                    "vm_bind_async vm={vm_id:#x} op[{i}] kind={op_kind} va={va:#x} size={size:#x} rejected: {e:?}\n"
                 );
             })?;
             validated.push((op, op_kind, va, size), GFP_KERNEL | __GFP_NOWARN)?;
@@ -767,7 +767,7 @@ impl TyrDrmFileData {
             })()
             .inspect_err(|e| {
                 pr_info!(
-                    "vm_bind_async vm={vm_id:#x} op[{i}] kind={op_kind} va={va:#x} size={size:#x} failed: {e:?}\n"
+                    "vm_bind_async vm={vm_id:#x} op[{i}] kind={op_kind} va={va:#x} size={size:#x} rejected: {e:?}\n"
                 );
             })?;
         }
