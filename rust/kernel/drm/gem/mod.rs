@@ -156,6 +156,12 @@ pub trait DriverObject: Sync + Send + Sized + 'static {
     /// probe error path) or after the device has been unregistered and its
     /// registration data has been dropped, so the `Registered` typestate must
     /// not be assumed.
+    ///
+    /// For a [`RECLAIMABLE`] object, it can run in memory reclaim, when a
+    /// shrinker drops the last reference. The hook then must not take a lock
+    /// that is held while memory is allocated with reclaim allowed.
+    ///
+    /// [`RECLAIMABLE`]: Self::RECLAIMABLE
     fn free(&self) {}
 
     /// Report the state of the object for fdinfo memory accounting.
