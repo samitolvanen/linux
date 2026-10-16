@@ -41,6 +41,7 @@ use kernel::{
 use crate::{
     driver::{
         IoMem,
+        TyrDrmDevice,
         TyrDrmRegistrationData, //
     },
     gpu::GpuInfo,
@@ -184,6 +185,12 @@ impl Mmu {
     /// caller parked on a closed gate never holds it.
     pub(crate) fn begin_hw_access(&self) -> HwReadGuard<'_> {
         self.hw_gate.read()
+    }
+
+    /// Enters a read section like `begin_hw_access`, or returns `None` while a reset owns the
+    /// hardware.
+    pub(crate) fn try_begin_hw_access(&self) -> Option<HwReadGuard<'_>> {
+        self.hw_gate.try_read()
     }
 
     /// Clears and unmasks the page-fault IRQs of the programmed AS slots.
@@ -336,6 +343,18 @@ impl Mmu {
         };
         removed.release();
     }
+}
+
+/// Fails with `EBUSY` while a failed MMU flush can still write to any BO.
+///
+/// Once the device is unbound, `suspend_at_unbind` has already halted the
+/// hardware.
+pub(crate) fn check_flushed(dev: &TyrDrmDevice) -> Result {
+    let guard = dev.registration_guard();
+    if guard.is_some_and(|g| g.registration_data_with(|data| data.mmu.flush_owed.load(Acquire))) {
+        return Err(EBUSY);
+    }
+    Ok(())
 }
 
 /// Returns whether a VM update failed with `e` because the VM's address space
