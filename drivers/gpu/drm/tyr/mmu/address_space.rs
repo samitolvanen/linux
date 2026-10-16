@@ -327,6 +327,20 @@ impl VmAsData {
         })
     }
 
+    /// Tries to acquire the per-VM operation lock without waiting.
+    pub(crate) fn try_lock_ops<'a>(
+        &'a self,
+        tdev: Option<&'a ARef<TyrDrmDevice>>,
+    ) -> Option<VmOpGuard<'a>> {
+        Some(VmOpGuard {
+            _op_lock: self.op_lock.try_lock()?,
+            _retry: tdev.map(|tdev| RetryTick {
+                tick_wanted: &self.tick_wanted,
+                tdev,
+            }),
+        })
+    }
+
     /// Computes the hardware configuration for this address space.
     ///
     /// The caller must ensure that the address space is evicted and cleaned up
