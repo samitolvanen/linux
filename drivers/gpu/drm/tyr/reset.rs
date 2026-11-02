@@ -41,7 +41,10 @@
 //! until `set_ready` enqueues the worker.
 
 use kernel::{
-    device::Device,
+    device::{
+        Bound,
+        Device, //
+    },
     devres::Devres,
     new_mutex,
     platform,
@@ -343,9 +346,12 @@ impl Controller {
 
         tdev.cancel_fw_ping();
         let parked = tick::pre_reset(&tdev);
-        let reset_result = run_hw_reset(&tdev, self.pdev.as_ref(), &self.iomem, &self.gate, || {
-            self.begin_restart()
-        });
+        // SAFETY: This worker is queued only after probe can no longer fail.
+        // `ResetHandle::unbind` empties the device slot and flushes this worker
+        // before the device unbinds.
+        let dev = unsafe { self.pdev.as_ref().as_bound() };
+        let reset_result =
+            run_hw_reset(&tdev, dev, &self.iomem, &self.gate, || self.begin_restart());
 
         // Latched before the sweep below, so a concurrent group create
         // cannot slip past both.
@@ -391,7 +397,7 @@ impl Controller {
 /// failed. `before_reboot` runs between the two.
 pub(crate) fn run_hw_reset(
     tdev: &TyrDrmDevice,
-    dev: &Device,
+    dev: &Device<Bound>,
     iomem: &Devres<IoMem>,
     gate: &HwGate,
     before_reboot: impl FnOnce(),
@@ -421,7 +427,7 @@ pub(crate) fn run_hw_reset(
 
     before_reboot();
 
-    let reboot_result = tdev.fw.post_reset(tdev);
+    let reboot_result = tdev.fw.post_reset(tdev, dev);
     if let Err(e) = &reboot_result {
         dev_err!(dev, "Firmware reboot after reset failed: {:?}\n", e);
     }

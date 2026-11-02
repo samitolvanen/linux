@@ -114,7 +114,7 @@ fn resume_hw_components(
     gpu::resume(dev, data)?;
     mmu::resume(dev, data)?;
     if reload || tdev.fw.needs_reload() {
-        tdev.fw.reload(tdev)
+        tdev.fw.reload(tdev, dev.as_ref())
     } else {
         tdev.fw.resume(tdev)
     }
