@@ -353,6 +353,18 @@ impl AddressSpaceManager {
         Ok(())
     }
 
+    /// Fails without polling if `slot` is already known to be stuck.
+    ///
+    /// A reset in progress absorbs the timeout's request, so ask again once the
+    /// reset controller is idle.
+    fn check_not_stuck(&self, slot: AsSlotIdx) -> Result {
+        if self.stuck[slot.get()] {
+            self.reset.schedule_if_idle();
+            return Err(ETIMEDOUT);
+        }
+        Ok(())
+    }
+
     /// Waits for an AS slot to become ready (not active).
     ///
     /// Returns an error if the slot is invalid, if polling times out, or if
@@ -361,9 +373,7 @@ impl AddressSpaceManager {
     fn as_wait_ready(&mut self, as_nr: usize) -> Result {
         let slot = self.validate_as_slot(as_nr)?;
 
-        if self.stuck[slot.get()] {
-            return Err(ETIMEDOUT);
-        }
+        self.check_not_stuck(slot)?;
 
         let op = || {
             let io = self.iomem.try_access().ok_or(ENODEV)?;
@@ -409,10 +419,7 @@ impl AddressSpaceManager {
     fn as_enable(&mut self, as_nr: usize, as_config: &AddressSpaceConfig) -> Result {
         let slot = self.validate_as_slot(as_nr)?;
         self.check_powered()?;
-
-        if self.stuck[slot.get()] {
-            return Err(ETIMEDOUT);
-        }
+        self.check_not_stuck(slot)?;
 
         {
             let io = self.iomem.try_access().ok_or(ENODEV)?;
