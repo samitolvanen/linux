@@ -1102,7 +1102,7 @@ impl AsyncBindOp {
                 size,
                 flags,
             } => job.push_map(vm, bo, bo_offset, size, va, flags)?,
-            AsyncBindKind::Unmap { va, size } => job.push_unmap(va, size)?,
+            AsyncBindKind::Unmap { va, size } => job.push_unmap(vm, va, size)?,
             AsyncBindKind::Empty { .. } => {}
         }
 
