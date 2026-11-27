@@ -1044,7 +1044,7 @@ impl Default for SuspendState {
 }
 
 /// Per-queue snapshot of the active GPU sync-wait. Populated when the
-/// firmware reports `BlockedReason::SyncWait` for the queue's CS.
+/// firmware reports `CsBlockedReason::SyncWait` for the queue's CS.
 ///
 /// `cached` carries a BO resolution from a prior evaluation. It
 /// stores its own `(gpu_va, sync64)` so the next evaluation can
