@@ -219,7 +219,7 @@ struct PendingFences {
 }
 
 /// Per-queue snapshot of the active GPU sync-wait. Populated when the
-/// firmware reports `BlockedReason::SyncWait` for the queue's CS.
+/// firmware reports `CsBlockedReason::SyncWait` for the queue's CS.
 ///
 /// `cached` carries a BO resolution from a prior evaluation; it
 /// stores its own `(gpu_va, sync64)` so the next evaluation can
@@ -1305,7 +1305,7 @@ impl StageOps<TyrQueueOps> for QueueCompletionStage {
         // Wake at the remaining deadline. The submit fence's
         // progress callback (registered by the framework's
         // `process_exec`) will wake the pipeline earlier when
-        // `Scheduler::sync_upd_step` signals the fence in response
+        // `Scheduler::process_fw_events` signals the fence in response
         // to a sync-update IRQ; this `WaitFor` is just the
         // worst-case bound for actually faulting the job.
         StageAdvance::WaitFor(self.timeout - adjusted_elapsed)
