@@ -135,7 +135,7 @@ pub(in crate::fw) use self::{
 };
 
 // Re-exports visible crate-wide. The scheduler's per-tick CSG_INPUT
-// programming (`Scheduler::program_csg_activate`) and per-tick CSG_REQ
+// programming (`Scheduler::program_csg_activate`) and the CSG_REQ
 // apply step (`Scheduler::apply_csg_updates`) construct typed bitfield
 // values for these registers without otherwise depending on the rest of
 // the `crate::fw` module.
@@ -987,7 +987,7 @@ mod csg {
                 31:31 progress_timer_event => bool;
             }
 
-            /// Global acknowledge IRQ mask.
+            /// CSG acknowledge IRQ mask.
             ///
             /// Controls which flags in CSG_ACK trigger a host IRQ when updated.
             pub CSG_ACK_IRQ_MASK(u32) @ 0x04 {

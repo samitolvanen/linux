@@ -72,7 +72,7 @@ const GROUP_PRIORITY_COUNT: usize = Priority::num_priorities();
 /// Maximum number of CSG slots the scheduler can address.
 ///
 /// One entry per CSG priority. `Scheduler::init` caps the slot count the
-/// firmware reports at this many. Bounds the fixed-capacity per-tick
+/// firmware reports at this many. Bounds the fixed-capacity
 /// accumulator so tick callbacks never allocate.
 pub(crate) const MAX_CSGS: usize = MAX_CSG_PRIO as usize + 1;
 
@@ -126,7 +126,7 @@ pub(crate) struct CsgSlotData {
     pub(in crate::sched) fw_priority: u32,
 }
 
-/// Per-tick accumulator for CSG slot programming.
+/// Accumulator of staged CSG slot updates for one `apply_csg_updates` call.
 ///
 /// CSG slot operations need to coalesce multiple per-slot writes into a
 /// single CSG_REQ word, ring the per-CSG doorbell once, then wait for
@@ -139,8 +139,8 @@ pub(crate) struct CsgSlotData {
 pub(crate) struct CsgUpdateContext {
     pub(crate) req_value: [CSG_REQ; MAX_CSGS],
     pub(crate) req_mask: [CSG_REQ; MAX_CSGS],
-    /// Per-slot bits acknowledged by the firmware in response to this
-    /// tick's `req_value` writes. Bits in `req_mask` missing from here
+    /// Per-slot bits acknowledged by the firmware in response to the staged
+    /// `req_value` writes. Bits in `req_mask` missing from here
     /// mark the slot as timed out (see `timedout_mask`).
     pub(crate) acked_reqs: [CSG_REQ; MAX_CSGS],
     /// CSG_DB_REQ bits to toggle per slot (per-CS doorbell ring requests).
