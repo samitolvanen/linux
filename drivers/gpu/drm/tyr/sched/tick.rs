@@ -242,12 +242,17 @@ pub(crate) fn tick_step(tdev: &ARef<TyrDrmDevice>, fw: &Firmware<'_>) -> Result 
 pub(crate) fn suspend(tdev: &ARef<TyrDrmDevice>, reg_data: &TyrDrmRegistrationData<'_>) {
     let mut teardown_mask: u32 = 0;
     let mut evicted_groups: [Option<Arc<Group>>; MAX_CSGS] = [const { None }; MAX_CSGS];
+    let mut dead_groups = List::<Group, 0>::new();
 
     let result = tdev.with_locked_scheduler(|sched| {
         // Record the suspend under the scheduler mutex so tick paths that
         // re-check it there observe it once the eviction below begins.
         tdev.sched_suspended.store(true, Relaxed);
-        Tick::new(sched, &mut teardown_mask, &mut evicted_groups).suspend(tdev, reg_data)
+        Tick::new(sched, &mut teardown_mask, &mut evicted_groups).suspend(
+            tdev,
+            reg_data,
+            &mut dead_groups,
+        )
     });
     if let Err(e) = result {
         dev_err!(
@@ -263,6 +268,11 @@ pub(crate) fn suspend(tdev: &ARef<TyrDrmDevice>, reg_data: &TyrDrmRegistrationDa
         if let Some(group) = evicted_groups.get_mut(csg_idx.get()).and_then(Option::take) {
             group.schedule_term();
         }
+    }
+
+    while let Some(list_arc) = dead_groups.pop_front() {
+        let group: Arc<Group> = list_arc.into_arc();
+        group.schedule_term();
     }
 }
 
@@ -1158,11 +1168,14 @@ impl<'a> Tick<'a> {
     ///
     /// Like `halt_and_unbind_evicted_groups` with nothing kept, but leaves no
     /// group bound even on failure. The L2/LSC caches are then cleaned so the
-    /// firmware-written suspend buffers reach memory before power loss.
+    /// firmware-written suspend buffers reach memory before power loss. If
+    /// the clean fails, the terminated suspended groups move to `dead` for
+    /// the caller to tear down after the mutex is released.
     fn suspend(
         &mut self,
         tdev: &ARef<TyrDrmDevice>,
         reg_data: &TyrDrmRegistrationData<'_>,
+        dead: &mut List<Group, 0>,
     ) -> Result<()> {
         let mut context = CsgUpdateContext::new();
 
@@ -1210,6 +1223,31 @@ impl<'a> Tick<'a> {
                 tdev.as_ref(),
                 "cache clean on suspend failed, terminating suspended groups\n"
             );
+            let lists = Iterator::chain(
+                self.sched.runnable_groups.iter_mut(),
+                &mut self.sched.idle_groups,
+            );
+            for list in lists {
+                let mut cursor = list.cursor_front();
+                while let Some(peek) = cursor.peek_next() {
+                    let suspended = peek.arc().with_locked_inner(|inner| {
+                        let suspended = inner.state == State::Suspended;
+                        if suspended {
+                            inner.list_state = GroupListState::None;
+                            inner.terminate_evicted_by_timeout();
+                        }
+                        suspended
+                    });
+                    if suspended {
+                        dead.push_back(peek.remove());
+                    } else {
+                        cursor.move_next();
+                    }
+                }
+            }
+            for group in dead.iter() {
+                self.sched.remove_group_from_wait_list(&group);
+            }
             let csg_slot_manager = tdev.csg_slot_manager.lock();
             for i in 0..MAX_CSGS {
                 let Some(slot_data) = csg_slot_manager.slot_data(i) else {
