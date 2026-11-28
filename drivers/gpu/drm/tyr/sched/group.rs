@@ -1306,7 +1306,7 @@ impl Pool {
             groupgetstate.fatal_queues = fatal_queues;
         }
 
-        if innocent {
+        if innocent && fatal_queues == 0 {
             groupgetstate.state |=
                 uapi::drm_panthor_group_state_flags_DRM_PANTHOR_GROUP_STATE_INNOCENT;
         }
