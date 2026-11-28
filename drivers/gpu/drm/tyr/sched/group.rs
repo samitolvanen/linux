@@ -175,10 +175,11 @@ pub(crate) struct GroupInner {
     fatal_queues: u32,
     /// Set once the group must not run again.
     pub(crate) fatal: bool,
-    /// Set when a queue job or the CSG progress timer times out, or when the
-    /// group's CSG fails to halt for a reset or power-down.
+    /// Set when a queue job or the CSG progress timer times out, or when a
+    /// reset or power-down fails to halt the group or to save its state.
     pub(crate) timedout: bool,
-    /// Set when a CSG update failure forced a still-runnable group off its slot.
+    /// Set with `timedout` when a reset or power-down fails to halt a group
+    /// that could still run, or to save its state.
     pub(crate) innocent: bool,
     // Cached from Group::queues.len(); GroupInner has no borrow of Group.
     queue_count: usize,
@@ -213,6 +214,12 @@ impl GroupInner {
             self.innocent = true;
         }
         self.mark_timedout();
+    }
+
+    /// Records a timeout eviction and marks the group terminated.
+    pub(crate) fn terminate_evicted_by_timeout(&mut self) {
+        self.mark_evicted_by_timeout();
+        self.state = State::Terminated;
     }
 
     pub(crate) fn blocked_queues(&self) -> u32 {

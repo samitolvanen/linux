@@ -1134,7 +1134,7 @@ impl<'a> Tick<'a> {
                 let suspended = group.with_locked_inner(|inner| {
                     let suspended = inner.state == State::Suspended;
                     if suspended {
-                        inner.state = State::Terminated;
+                        inner.terminate_evicted_by_timeout();
                     }
                     suspended
                 });
@@ -1147,7 +1147,9 @@ impl<'a> Tick<'a> {
                 let Some(slot_data) = csg_slot_manager.slot_data(i) else {
                     continue;
                 };
-                slot_data.group.set_state(State::Terminated);
+                slot_data
+                    .group
+                    .with_locked_inner(|inner| inner.terminate_evicted_by_timeout());
             }
         }
 
