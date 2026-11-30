@@ -21,11 +21,11 @@ use crate::{
         aref::ARef,
         atomic::{
             ordering,
-            Atomic,
-            AtomicFlag,
-            AtomicType, //
+            AtomicFlag, //
         },
-        Arc, //
+        new_mutex,
+        Arc,
+        Mutex, //
     },
     types::ForeignOwnable, //
 };
@@ -915,23 +915,20 @@ unsafe impl<P: Send> Sync for PMPayload<P> {}
 /// The state alternates between `Disabled` and `Enabled` until
 /// `Registration::drop` sets `Dead`, which is final.
 #[derive(Clone, Copy, PartialEq, Eq)]
-#[repr(i32)]
 enum PMContextState {
-    Disabled = 0,
-    Enabled = 1,
-    Dead = 2,
+    Disabled,
+    Enabled,
+    Dead,
 }
 
-// SAFETY: `PMContextState` and `i32` have the same size and alignment, and
-// `PMContextState` is round-trip transmutable to `i32`.
-unsafe impl AtomicType for PMContextState {
-    type Repr = i32;
-}
-
+#[pin_data]
 struct PMContextInner<D: driver::DriverLayout, T: PMOps<D>> {
     dev: ARef<device::Device>,
     /// A context outliving its registration cannot enable or disable runtime PM.
-    state: Atomic<PMContextState>,
+    /// `enable()`, `disable()` and the registration drop hold the lock across
+    /// their runtime PM calls.
+    #[pin]
+    state: Mutex<PMContextState>,
     /// Optional driver-selected runtime PM request PMProfiles.
     ///
     /// Set of runtime PM predefined PMProfiles that can be used by the driver
@@ -979,51 +976,44 @@ impl<D: driver::DriverLayout, T: PMOps<D>> PMContext<D, T> {
 
     /// Enable runtime PM.
     ///
-    /// Fails with `EINVAL` once the registration has been dropped.
+    /// Fails with `EBUSY` for a context that is already enabled, and with
+    /// `EINVAL` for [`RuntimePMState::Unknown`] or once the registration has
+    /// been dropped. It also returns any error from setting the initial status.
+    ///
+    /// Must not be called from runtime PM callbacks. The context lock can be
+    /// held while those callbacks run or are waited for.
     pub fn enable(&self, state: RuntimePMState) -> Result {
-        match self.inner.state.cmpxchg(
-            PMContextState::Disabled,
-            PMContextState::Enabled,
-            ordering::Full,
-        ) {
-            Ok(_) => (),
-            Err(PMContextState::Enabled) => return Err(EBUSY),
-            Err(_) => return Err(EINVAL),
+        let mut ctx_state = self.inner.state.lock();
+        match *ctx_state {
+            PMContextState::Disabled => (),
+            PMContextState::Enabled => return Err(EBUSY),
+            PMContextState::Dead => return Err(EINVAL),
         }
         Self::apply_config(&self.inner.dev, &self.inner.configs);
         match state {
             RuntimePMState::Resumed => Request::mark_active(&self.inner.dev),
             RuntimePMState::Suspended => Request::mark_suspended(&self.inner.dev),
             _ => Err(EINVAL),
-        }
-        .inspect_err(|_| {
-            let _ = self.inner.state.cmpxchg(
-                PMContextState::Enabled,
-                PMContextState::Disabled,
-                ordering::Full,
-            );
-        })?;
+        }?;
         Request::runtime_enable(&self.inner.dev);
+        *ctx_state = PMContextState::Enabled;
         Ok(())
     }
     /// Disable runtime PM.
     ///
-    /// Fails with `EINVAL` once the registration has been dropped.
+    /// Fails with `EINVAL` for a context that is not enabled, including once
+    /// the registration has been dropped.
+    ///
+    /// Must not be called from runtime PM callbacks. The context lock can be
+    /// held while those callbacks run or are waited for.
     pub fn disable(&self) -> Result {
-        if self
-            .inner
-            .state
-            .cmpxchg(
-                PMContextState::Enabled,
-                PMContextState::Disabled,
-                ordering::Full,
-            )
-            .is_err()
-        {
+        let mut ctx_state = self.inner.state.lock();
+        if *ctx_state != PMContextState::Enabled {
             return Err(EINVAL);
         }
         Self::apply_config(&self.inner.dev, &[PMConfig::AutoSuspend(false)]);
         Request::runtime_disable(&self.inner.dev);
+        *ctx_state = PMContextState::Disabled;
         Ok(())
     }
 
@@ -1300,14 +1290,14 @@ impl<'bound, D: driver::DriverLayout, T: PMOps<D>> Registration<'bound, D, T> {
             GFP_KERNEL,
         )?;
 
-        let inner_ctx = Arc::new(
-            PMContextInner {
+        let inner_ctx = Arc::pin_init(
+            pin_init!(PMContextInner {
                 dev: dev.into(),
-                state: Atomic::new(PMContextState::Disabled),
+                state <- new_mutex!(PMContextState::Disabled),
                 profiles: profiles.unwrap_or_default(),
                 configs: configs.unwrap_or_default(),
                 _marker: PhantomData,
-            },
+            }),
             GFP_KERNEL,
         )?;
 
@@ -1341,17 +1331,14 @@ impl<D: driver::DriverLayout, T: PMOps<D>> Drop for Registration<'_, D, T> {
         // created for. Runtime PM is disabled first, and `pm_runtime_barrier`
         // waits for pending runtime PM work/callbacks before the callback data
         // is removed below.
-        if self
-            .ctx
-            .inner
-            .state
-            .xchg(PMContextState::Dead, ordering::Full)
-            == PMContextState::Enabled
-        {
+        let mut ctx_state = self.ctx.inner.state.lock();
+        if *ctx_state == PMContextState::Enabled {
             PMContext::<D, T>::apply_config(&self.ctx.inner.dev, &[PMConfig::AutoSuspend(false)]);
             Request::runtime_disable(&self.ctx.inner.dev);
         }
+        *ctx_state = PMContextState::Dead;
         Request::barrier(&self.ctx.inner.dev);
+        drop(ctx_state);
 
         // SAFETY: The pointer, if non-null, was stored by `Registration::new`
         // using `Pin<KBox<RegistrationData<T>>>::into_foreign`. Runtime PM has
