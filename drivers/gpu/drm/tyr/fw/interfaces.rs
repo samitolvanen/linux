@@ -135,6 +135,10 @@ mod iface {
             IoKnownSize, //
         },
         prelude::*,
+        ptr::{
+            Alignable,
+            Alignment, //
+        },
         sync::Arc,
         warn_on, //
     };
@@ -144,9 +148,10 @@ mod iface {
     /// Firmware interface wrapper for accessing CSF shared memory regions.
     ///
     /// Provides bounds-checked access to firmware interface blocks mapped into
-    /// driver memory via a VMap.
+    /// driver memory via a VMap. `ALIGN` is the alignment of the block base, 8
+    /// for blocks with 64-bit registers.
     #[derive(Clone)]
-    pub(in crate::fw) struct FwInterface<const FW_IFACE_SIZE: usize> {
+    pub(in crate::fw) struct FwInterface<const FW_IFACE_SIZE: usize, const ALIGN: usize = 4> {
         /// Virtual mapping of the shared memory buffer.
         ///
         /// # Invariants
@@ -156,18 +161,23 @@ mod iface {
         /// the last reference drops on teardown, satisfying this.
         vmap: Arc<VMapOwned<BoData>>,
         /// Offset within the shared memory buffer where this interface starts.
+        ///
+        /// # Invariants
+        ///
+        /// `vmap.addr() + offset` is aligned to `ALIGN`.
         offset: usize,
     }
 
-    impl<const FW_IFACE_SIZE: usize> FwInterface<FW_IFACE_SIZE> {
+    impl<const FW_IFACE_SIZE: usize, const ALIGN: usize> FwInterface<FW_IFACE_SIZE, ALIGN> {
         /// Creates a new firmware interface wrapper at the specified MCU virtual address.
         ///
-        /// Validates that the whole interface block is within the section's address range.
+        /// Validates that the whole interface block is within the section's address range
+        /// and that its base is aligned to `ALIGN`.
         pub(in crate::fw) fn new(
             vmap: &VMapOwned<BoData>,
             va_range: &Range<u64>,
             shared_iface_addr: u64,
-        ) -> Result<FwInterface<FW_IFACE_SIZE>> {
+        ) -> Result<FwInterface<FW_IFACE_SIZE, ALIGN>> {
             let shared_mem_start = va_range.start;
             let shared_mem_end = va_range.end;
 
@@ -187,14 +197,24 @@ mod iface {
             }
 
             let offset = (shared_iface_addr - shared_mem_start) as usize;
-            Ok(FwInterface {
-                vmap: Arc::new(vmap.owner().owned_vmap::<0>()?, GFP_KERNEL)?,
-                offset,
-            })
+            let vmap = Arc::new(vmap.owner().owned_vmap::<0>()?, GFP_KERNEL)?;
+
+            let addr = vmap.addr().wrapping_add(offset);
+            if addr.align_down(Alignment::new::<ALIGN>()) != addr {
+                pr_err!(
+                    "FwInterface::new: interface at 0x{:x} is not {}-byte aligned\n",
+                    shared_iface_addr,
+                    ALIGN
+                );
+                return Err(EINVAL);
+            }
+
+            // INVARIANT: The base address was checked against `ALIGN` above.
+            Ok(FwInterface { vmap, offset })
         }
     }
 
-    impl<const FW_IFACE_SIZE: usize> Io for FwInterface<FW_IFACE_SIZE> {
+    impl<const FW_IFACE_SIZE: usize, const ALIGN: usize> Io for FwInterface<FW_IFACE_SIZE, ALIGN> {
         #[inline]
         fn addr(&self) -> usize {
             self.vmap.addr() + self.offset
@@ -206,12 +226,18 @@ mod iface {
         }
     }
 
-    impl<const FW_IFACE_SIZE: usize> IoKnownSize for FwInterface<FW_IFACE_SIZE> {
+    impl<const FW_IFACE_SIZE: usize, const ALIGN: usize> IoKnownSize
+        for FwInterface<FW_IFACE_SIZE, ALIGN>
+    {
         const MIN_SIZE: usize = FW_IFACE_SIZE;
     }
 
-    impl<T: Zeroable, const FW_IFACE_SIZE: usize> IoCapable<T> for FwInterface<FW_IFACE_SIZE> {
+    impl<T: Zeroable, const FW_IFACE_SIZE: usize, const ALIGN: usize> IoCapable<T>
+        for FwInterface<FW_IFACE_SIZE, ALIGN>
+    {
         unsafe fn io_read(&self, addr: usize) -> T {
+            const_assert!(ALIGN % align_of::<T>() == 0);
+
             let base = self.addr();
             let size = size_of::<T>();
 
@@ -228,11 +254,15 @@ mod iface {
 
             let ptr = addr as *const T;
 
-            // SAFETY: ptr is within bounds (checked above) and valid for the VMap lifetime.
+            // SAFETY: ptr is within bounds (checked above) and valid for the VMap lifetime. The
+            // base is aligned to `ALIGN`, which is a multiple of `T`'s alignment. `Io` accessors
+            // pass offsets that are multiples of the access size, so ptr is aligned for `T`.
             unsafe { read_volatile(ptr) }
         }
 
         unsafe fn io_write(&self, value: T, addr: usize) {
+            const_assert!(ALIGN % align_of::<T>() == 0);
+
             let base = self.addr();
             let size = size_of::<T>();
 
@@ -249,7 +279,9 @@ mod iface {
 
             let ptr = addr as *mut T;
 
-            // SAFETY: ptr is within bounds (checked above) and valid for the VMap lifetime.
+            // SAFETY: ptr is within bounds (checked above) and valid for the VMap lifetime. The
+            // base is aligned to `ALIGN`, which is a multiple of `T`'s alignment. `Io` accessors
+            // pass offsets that are multiples of the access size, so ptr is aligned for `T`.
             unsafe { write_volatile(ptr, value) };
         }
     }

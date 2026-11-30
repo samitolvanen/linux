@@ -34,8 +34,8 @@ enum CsInterfaceState {
 
 struct EnabledCsInterface {
     cs_control: FwInterface<CS_CONTROL_BLOCK_SIZE>,
-    cs_input: FwInterface<CS_KERNEL_INPUT_BLOCK_SIZE>,
-    cs_output: FwInterface<CS_KERNEL_OUTPUT_BLOCK_SIZE>,
+    cs_input: FwInterface<CS_KERNEL_INPUT_BLOCK_SIZE, 8>,
+    cs_output: FwInterface<CS_KERNEL_OUTPUT_BLOCK_SIZE, 8>,
 }
 
 pub(crate) struct CsInterface {
@@ -121,14 +121,14 @@ impl CsInterface {
         )?;
 
         let input_va = cs_control.read(STREAM_INPUT_VA).value().get();
-        let cs_input = FwInterface::<CS_KERNEL_INPUT_BLOCK_SIZE>::new(
+        let cs_input = FwInterface::<CS_KERNEL_INPUT_BLOCK_SIZE, 8>::new(
             &shared_section.vmap,
             &shared_section.va_range,
             input_va.into(),
         )?;
 
         let output_va = cs_control.read(STREAM_OUTPUT_VA).value().get();
-        let cs_output = FwInterface::<CS_KERNEL_OUTPUT_BLOCK_SIZE>::new(
+        let cs_output = FwInterface::<CS_KERNEL_OUTPUT_BLOCK_SIZE, 8>::new(
             &shared_section.vmap,
             &shared_section.va_range,
             output_va.into(),

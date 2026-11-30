@@ -77,7 +77,7 @@ enum CsgInterfaceState {
 }
 
 struct EnabledCsgInterface {
-    csg_input: FwInterface<CSG_INPUT_BLOCK_SIZE>,
+    csg_input: FwInterface<CSG_INPUT_BLOCK_SIZE, 8>,
     csg_output: FwInterface<CSG_OUTPUT_BLOCK_SIZE>,
     features: GROUP_FEATURES,
     suspend_size: u32,
@@ -164,7 +164,7 @@ impl CsgInterface {
         )?;
 
         let input_va = csg_control.read(GROUP_INPUT_VA).value().get();
-        let csg_input = FwInterface::<CSG_INPUT_BLOCK_SIZE>::new(
+        let csg_input = FwInterface::<CSG_INPUT_BLOCK_SIZE, 8>::new(
             &shared_section.vmap,
             &shared_section.va_range,
             input_va.into(),
@@ -313,7 +313,7 @@ impl CsgInterface {
     pub(in super::super) fn clone_req_ack_io(
         &self,
     ) -> Result<(
-        FwInterface<CSG_INPUT_BLOCK_SIZE>,
+        FwInterface<CSG_INPUT_BLOCK_SIZE, 8>,
         FwInterface<CSG_OUTPUT_BLOCK_SIZE>,
     )> {
         let enabled = match &self.state {

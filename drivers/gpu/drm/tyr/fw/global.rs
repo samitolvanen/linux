@@ -122,13 +122,13 @@ fn has_64bit_ep_req(version: GLB_VERSION) -> bool {
 }
 
 struct GlobalInterfaceRequests<'a> {
-    input: &'a FwInterface<GLB_INPUT_BLOCK_SIZE>,
+    input: &'a FwInterface<GLB_INPUT_BLOCK_SIZE, 8>,
     output: &'a FwInterface<GLB_OUTPUT_BLOCK_SIZE>,
 }
 
 impl<'a> GlobalInterfaceRequests<'a> {
     fn new(
-        input: &'a FwInterface<GLB_INPUT_BLOCK_SIZE>,
+        input: &'a FwInterface<GLB_INPUT_BLOCK_SIZE, 8>,
         output: &'a FwInterface<GLB_OUTPUT_BLOCK_SIZE>,
     ) -> Self {
         Self { input, output }
@@ -183,7 +183,7 @@ enum GlobalInterfaceState {
 #[expect(dead_code)]
 struct EnabledGlobalInterface {
     glb_control: FwInterface<GLB_CONTROL_BLOCK_SIZE>,
-    glb_input: FwInterface<GLB_INPUT_BLOCK_SIZE>,
+    glb_input: FwInterface<GLB_INPUT_BLOCK_SIZE, 8>,
     glb_output: FwInterface<GLB_OUTPUT_BLOCK_SIZE>,
     csg_stride: usize,
     csg_num: usize,
@@ -537,7 +537,7 @@ impl InnerGlobalInterface {
         );
 
         let input_va = glb_control.read(GLB_INPUT_VA);
-        let glb_input = FwInterface::<GLB_INPUT_BLOCK_SIZE>::new(
+        let glb_input = FwInterface::<GLB_INPUT_BLOCK_SIZE, 8>::new(
             &shared_section.vmap,
             &shared_section.va_range,
             input_va.value().get().into(),
@@ -629,7 +629,7 @@ impl InnerGlobalInterface {
     }
 
     fn configure_glb_input(
-        glb_input: &FwInterface<GLB_INPUT_BLOCK_SIZE>,
+        glb_input: &FwInterface<GLB_INPUT_BLOCK_SIZE, 8>,
         gpu_info: &GpuInfo,
         core_clk_rate: u64,
     ) -> Result {
@@ -670,7 +670,7 @@ impl InnerGlobalInterface {
     }
 
     fn configure_glb_requests(
-        glb_input: &FwInterface<GLB_INPUT_BLOCK_SIZE>,
+        glb_input: &FwInterface<GLB_INPUT_BLOCK_SIZE, 8>,
         glb_output: &FwInterface<GLB_OUTPUT_BLOCK_SIZE>,
         has_glb_state: bool,
     ) -> Result<GLB_REQ> {
