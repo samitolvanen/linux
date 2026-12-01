@@ -632,8 +632,8 @@ impl Scheduler {
 
     /// Programs the static CSG_INPUT and per-CS CS_INPUT registers for
     /// a slot the manager has just bound, publishes the binding, and
-    /// stages the matching CSG_REQ transition and per-CS doorbell
-    /// rings.
+    /// stages the matching CSG_REQ transition, plus the per-CS doorbell
+    /// rings for a `Start`.
     ///
     /// Every fallible step runs before anything is published or staged,
     /// so a failure leaves both the group and the accumulator untouched.
@@ -688,9 +688,19 @@ impl Scheduler {
             queue.sync_extract_init()?;
         }
 
+        let state = match group.state() {
+            group::State::Suspended => CsgExecutionState::Resume,
+            _ => CsgExecutionState::Start,
+        };
+
         let mut db_mask = CsDbMask::empty();
         fw.with_csg_mut(slot_idx, |csg| {
             csg.program_activate_inputs(&inputs)?;
+            // On `Resume`, a doorbell request left on the slot may
+            // acknowledge an event pending at suspend.
+            if state == CsgExecutionState::Resume {
+                csg.cancel_input_db_req()?;
+            }
             group.tiler_oom_seen.store(0, Relaxed);
             for (cs_idx, queue) in group.indexed_queues() {
                 let cs = csg.cs_mut(cs_idx.get()).ok_or(EINVAL)?;
@@ -714,13 +724,11 @@ impl Scheduler {
             inner.csg_id = Some(slot_idx);
         });
 
-        let state = match group.state() {
-            group::State::Suspended => CsgExecutionState::Resume,
-            _ => CsgExecutionState::Start,
-        };
         context.set_state(csg_idx, state);
         context.toggle_reqs(csg_idx, CsgReqToggle::EpCfg);
-        context.add_db_toggle(csg_idx, db_mask);
+        if state == CsgExecutionState::Start {
+            context.add_db_toggle(csg_idx, db_mask);
+        }
         Ok(())
     }
 
