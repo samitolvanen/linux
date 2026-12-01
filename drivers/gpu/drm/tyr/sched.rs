@@ -366,9 +366,20 @@ impl crate::slot::SlotOperations for CsgSlotOps {
             queue.sync_extract_init()?;
         }
 
+        let state = match group.state() {
+            group::State::Suspended => CsgExecutionState::Resume,
+            _ => CsgExecutionState::Start,
+        };
+
         let mut db_mask = CsDbMask::empty();
         self.fw.with_csg_mut(slot_idx, |csg| {
             csg.program_activate_inputs(&inputs)?;
+            // On `Resume`, cancel any doorbell request left pending on the
+            // stopped slot, for example by the previous group. It was not
+            // made for this binding, so the resume must not carry it.
+            if state == CsgExecutionState::Resume {
+                csg.cancel_input_db_req()?;
+            }
             group.tiler_oom_seen.store(0, Relaxed);
             for (cs_idx, queue) in group.indexed_queues() {
                 let cs = csg.cs_mut(cs_idx.get()).ok_or(EINVAL)?;
@@ -399,13 +410,11 @@ impl crate::slot::SlotOperations for CsgSlotOps {
         });
         group.set_active(true);
 
-        let state = match group.state() {
-            group::State::Suspended => CsgExecutionState::Resume,
-            _ => CsgExecutionState::Start,
-        };
         ctx.set_state(csg_idx, state);
         ctx.toggle_reqs(csg_idx, CsgReqToggle::EpCfg);
-        ctx.add_db_toggle(csg_idx, db_mask);
+        if state == CsgExecutionState::Start {
+            ctx.add_db_toggle(csg_idx, db_mask);
+        }
         rollback.dismiss();
         Ok(())
     }
