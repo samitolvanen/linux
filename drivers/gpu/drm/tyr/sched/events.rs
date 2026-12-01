@@ -399,6 +399,8 @@ impl Scheduler {
             let irq_ack = csg.read_input_irq_ack()?;
             let pending = (req ^ ack) & pending_mask;
             let pending_cs_irqs = irq_req ^ irq_ack.mask();
+            // Order the `CS_ACK` reads after the `CSG_ACK` and `CSG_IRQ_REQ` reads.
+            dma_rmb();
 
             if pending != 0 {
                 csg.update_input_req(CSG_REQ::from_raw(ack & pending), CSG_REQ::from_raw(pending))?;
