@@ -566,6 +566,25 @@ impl CsgInterface {
         Ok(())
     }
 
+    /// Cancels every pending per-CS doorbell request by writing
+    /// `CSG_DB_ACK` back to `CSG_DB_REQ`.
+    ///
+    /// The CSG must be stopped so that `CSG_DB_ACK` does not change.
+    ///
+    /// Returns `EINVAL` if the interface is not enabled.
+    pub(crate) fn cancel_input_db_req(&self) -> Result {
+        let enabled = match &self.state {
+            CsgInterfaceState::Enabled(e) => e,
+            CsgInterfaceState::Disabled => return Err(EINVAL),
+        };
+
+        let ack = enabled.csg_output.read(CSG_DB_ACK).into_raw();
+        enabled
+            .csg_input
+            .write(CSG_DB_REQ, CSG_DB_REQ::from_raw(ack));
+        Ok(())
+    }
+
     pub(crate) fn read_input_irq_ack(&self) -> Result<CSG_IRQ_ACK> {
         let enabled = match &self.state {
             CsgInterfaceState::Enabled(e) => e,
