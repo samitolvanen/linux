@@ -385,13 +385,6 @@ impl CsgInterface {
         Ok((enabled.csg_input.clone(), enabled.csg_output.clone()))
     }
 
-    #[expect(dead_code)]
-    pub(in super::super) fn write_input_req(&self, req: CSG_REQ) {
-        if let CsgInterfaceState::Enabled(enabled) = &self.state {
-            enabled.csg_input.write(CSG_REQ, req);
-        }
-    }
-
     /// Read-modify-writes `CSG_REQ`, setting the bits in `mask` to
     /// `value` and preserving all other bits.
     ///
@@ -525,23 +518,6 @@ impl CsgInterface {
         Ok(())
     }
 
-    #[expect(dead_code)]
-    pub(crate) fn read_input_db_req(&self) -> Result<CSG_DB_REQ> {
-        let enabled = match &self.state {
-            CsgInterfaceState::Enabled(e) => e,
-            CsgInterfaceState::Disabled => return Err(EINVAL),
-        };
-
-        Ok(enabled.csg_input.read(CSG_DB_REQ))
-    }
-
-    #[expect(dead_code)]
-    pub(crate) fn write_input_db_req(&self, req: CSG_DB_REQ) {
-        if let CsgInterfaceState::Enabled(enabled) = &self.state {
-            enabled.csg_input.write(CSG_DB_REQ, req);
-        }
-    }
-
     /// Toggles the bits in `mask` of `CSG_DB_REQ` against the current
     /// `CSG_DB_ACK`, requesting a per-CS doorbell ring on the next
     /// global doorbell write.
@@ -611,16 +587,6 @@ impl CsgInterface {
         };
 
         Ok(enabled.csg_output.read(CSG_ACK))
-    }
-
-    #[expect(dead_code)]
-    pub(in super::super) fn read_output_db_ack(&self) -> Result<CSG_DB_ACK> {
-        let enabled = match &self.state {
-            CsgInterfaceState::Enabled(e) => e,
-            CsgInterfaceState::Disabled => return Err(EINVAL),
-        };
-
-        Ok(enabled.csg_output.read(CSG_DB_ACK))
     }
 
     pub(crate) fn read_output_irq_req(&self) -> Result<CSG_IRQ_REQ> {
