@@ -8,16 +8,15 @@
 
 use kernel::{
     device::Device,
-    io::{
-        Io,
-        Region, //
-    },
     prelude::*, //
 };
 
 use super::SharedSectionInfo;
 use crate::fw::interfaces::{
     CsBlockedReason,
+    CsControlBlock,
+    CsInputBlock,
+    CsOutputBlock,
     CsState,
     CsWaitCondition,
     FwInterface,
@@ -25,7 +24,6 @@ use crate::fw::interfaces::{
     CS_ACK_IRQ_MASK,
     CS_BASE,
     CS_CONFIG,
-    CS_CONTROL_BLOCK_SIZE,
     CS_FATAL,
     CS_FATAL_INFO,
     CS_FAULT,
@@ -34,8 +32,6 @@ use crate::fw::interfaces::{
     CS_HEAP_FRAG_END,
     CS_HEAP_VT_END,
     CS_HEAP_VT_START,
-    CS_KERNEL_INPUT_BLOCK_SIZE,
-    CS_KERNEL_OUTPUT_BLOCK_SIZE,
     CS_REQ,
     CS_SIZE,
     CS_STATUS_BLOCKED_REASON,
@@ -52,7 +48,6 @@ use crate::fw::interfaces::{
     STREAM_INPUT_VA,
     STREAM_OUTPUT_VA, //
 };
-use crate::fw::region::FwRegion;
 use crate::mmu::faults;
 use crate::regs::join_u64;
 
@@ -70,11 +65,11 @@ enum CsInterfaceState {
 /// When enabled, a CS Interface has control, input, and output system memory interfaces.
 struct EnabledCsInterface {
     /// Control block interface - provides CS capabilities and configuration.
-    cs_control: FwInterface<Region<CS_CONTROL_BLOCK_SIZE>>,
+    cs_control: FwInterface<CsControlBlock>,
     /// Input block interface - driver writes CS requests here.
-    cs_input: FwInterface<FwRegion<CS_KERNEL_INPUT_BLOCK_SIZE>>,
+    cs_input: FwInterface<CsInputBlock>,
     /// Output block interface - firmware writes CS acknowledgements here.
-    cs_output: FwInterface<FwRegion<CS_KERNEL_OUTPUT_BLOCK_SIZE>>,
+    cs_output: FwInterface<CsOutputBlock>,
 }
 
 /// Command Stream Interface
@@ -172,25 +167,14 @@ impl CsInterface {
             .ok_or(EINVAL)?;
 
         // Create a bounded interface for this CS's control block at the calculated address.
-        let cs_control =
-            FwInterface::<Region<CS_CONTROL_BLOCK_SIZE>>::new(dev, vmap, va_range, cs_control_va)?;
+        let cs_control = FwInterface::<CsControlBlock>::new(dev, vmap, va_range, cs_control_va)?;
 
         // Read the input and output VAs from the CS control block.
         let input_va = cs_control.read(STREAM_INPUT_VA).value().get();
-        let cs_input = FwInterface::<FwRegion<CS_KERNEL_INPUT_BLOCK_SIZE>>::new(
-            dev,
-            vmap,
-            va_range,
-            input_va.into(),
-        )?;
+        let cs_input = FwInterface::<CsInputBlock>::new(dev, vmap, va_range, input_va.into())?;
 
         let output_va = cs_control.read(STREAM_OUTPUT_VA).value().get();
-        let cs_output = FwInterface::<FwRegion<CS_KERNEL_OUTPUT_BLOCK_SIZE>>::new(
-            dev,
-            vmap,
-            va_range,
-            output_va.into(),
-        )?;
+        let cs_output = FwInterface::<CsOutputBlock>::new(dev, vmap, va_range, output_va.into())?;
 
         let enabled = EnabledCsInterface {
             cs_control,
