@@ -110,7 +110,9 @@ impl<T: 'static> Pool<T> {
 
 /// An allocated `Pool` index that holds no value yet.
 ///
-/// The index stays allocated until it is stored into or released.
+/// The index is released automatically on drop unless `Self::store` consumes
+/// the reservation.
+#[must_use]
 pub(crate) struct Reservation<'a, T: 'static> {
     pool: &'a Pool<T>,
     index: xarray::ReservedIndex,
@@ -122,21 +124,25 @@ impl<T: 'static> Reservation<'_, T> {
     /// The reservation already allocated the slot, so the store does not
     /// allocate. A failed store releases the index.
     pub(crate) fn store(self, value: Arc<T>) -> Result<usize> {
-        let xa = self.pool.xa.as_ref();
+        let (pool, index) = (self.pool, self.index);
+        core::mem::forget(self);
+
+        let xa = pool.xa.as_ref();
         let mut guard = xa.lock();
 
-        if let Err(e) = guard.store_reserved(self.index, value) {
-            guard.release(self.index);
+        if let Err(e) = guard.store_reserved(index, value) {
+            guard.release(index);
             // Dropping the last reference to the value can sleep.
             drop(guard);
             return Err(e.error);
         }
 
-        Ok(self.index.index())
+        Ok(index.index())
     }
+}
 
-    /// Releases the reserved index without storing a value.
-    pub(crate) fn release(self) {
+impl<T: 'static> Drop for Reservation<'_, T> {
+    fn drop(&mut self) {
         let xa = self.pool.xa.as_ref();
         let mut guard = xa.lock();
 
