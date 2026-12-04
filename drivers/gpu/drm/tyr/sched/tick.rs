@@ -325,23 +325,24 @@ pub(crate) fn unbind(tdev: &ARef<TyrDrmDevice>) {
     });
 }
 
-/// The groups `pre_reset` parked, handed back to `post_reset`.
+/// The groups `pre_reset` parked, released on drop.
+///
+/// Dropping this guard unparks every parked queue unconditionally, because a
+/// group whose terminal cleanup finished while the reset ran has no other
+/// release path. Unparking a group that is being torn down is harmless, since
+/// a job reaching submit behind it signals `ECANCELED` there.
+///
+/// Any group that can no longer run is then routed to cleanup because no tick
+/// will schedule it again. Scheduling termination records a request if the
+/// destroy path has not already made one, and does nothing otherwise.
+///
+/// Must not be dropped under the scheduler, slot-manager, or
+/// firmware-interface mutex (see `Group::unpark_queues`).
 #[must_use]
 pub(crate) struct ParkedGroups(KVec<Arc<Group>>);
 
-impl ParkedGroups {
-    /// Releases every queue `pre_reset` parked.
-    ///
-    /// The unpark is unconditional because a group whose terminal
-    /// cleanup finished while the reset ran has no other release path.
-    /// Unparking a group that is being torn down is harmless, since a
-    /// job reaching submit behind it signals ECANCELED there.
-    ///
-    /// A group that can no longer run is then routed to cleanup. No tick
-    /// would do that for it. The termination request wins when the
-    /// destroy path has not made one yet, and latches as a no-op
-    /// otherwise.
-    fn release(self) {
+impl Drop for ParkedGroups {
+    fn drop(&mut self) {
         for group in self.0.iter() {
             group.unpark_queues();
             if !group.can_run() {
@@ -399,7 +400,7 @@ pub(crate) fn post_reset(tdev: &ARef<TyrDrmDevice>, parked: ParkedGroups, reset_
         });
     }
 
-    parked.release();
+    drop(parked);
 }
 
 /// Identifies a group selected during rule evaluation.
