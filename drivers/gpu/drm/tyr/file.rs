@@ -1,6 +1,9 @@
 // SPDX-License-Identifier: GPL-2.0 or MIT
 
-use core::mem::offset_of;
+use core::{
+    marker::PhantomData,
+    mem::offset_of, //
+};
 
 use kernel::{
     alloc::KVec,
@@ -118,7 +121,7 @@ fn set_uobj<T: AsBytes>(usr_ptr: u64, usr_size: u32, min_size: usize, obj: &T) -
 /// reader past them. Mirrors `copy_struct_from_user`. A larger user stride is
 /// accepted only if its trailing bytes are zero, otherwise the call is
 /// rejected with `E2BIG`.
-pub(crate) fn read_padding_zero(reader: &mut UserSliceReader, len: usize) -> Result {
+fn read_padding_zero(reader: &mut UserSliceReader, len: usize) -> Result {
     let mut buf = [0u8; 64];
     let mut remaining = len;
     while remaining > 0 {
@@ -130,6 +133,92 @@ pub(crate) fn read_padding_zero(reader: &mut UserSliceReader, len: usize) -> Res
         remaining -= chunk;
     }
     Ok(())
+}
+
+/// Element wrapper decoded from a `drm_panthor_obj_array`.
+pub(crate) trait UapiArrayElem: FromBytes {
+    /// Size of the mandatory v1 UAPI fields. Must equal `size_of::<Self>()`,
+    /// which `UserObjArray` uses as the minimum accepted stride.
+    const MIN_SIZE: usize;
+}
+
+/// Checked sequential reader for a `drm_panthor_obj_array`.
+///
+/// Assumes v1 UAPI sizing where the minimum accepted stride equals
+/// `size_of::<T>()`. Validates `stride >= size_of::<T>()` and
+/// `stride.checked_mul(count)`. Each element read checks that any trailing
+/// bytes in `stride - size_of::<T>()` are zero (`E2BIG`), matching
+/// `copy_struct_from_user`.
+pub(crate) struct UserObjArray<T: UapiArrayElem> {
+    reader: UserSliceReader,
+    remaining: usize,
+    pad_len: usize,
+    _marker: PhantomData<T>,
+}
+
+impl<T: UapiArrayElem> UserObjArray<T> {
+    /// Opens `arr` for validated element-by-element reading.
+    ///
+    /// An empty array (`arr.count == 0`) succeeds without checking `stride` or
+    /// `array`.
+    pub(crate) fn new(arr: uapi::drm_panthor_obj_array) -> Result<Self> {
+        kernel::const_assert!(T::MIN_SIZE == size_of::<T>());
+        let count = arr.count as usize;
+        if count == 0 {
+            return Ok(Self {
+                reader: UserSlice::new(UserPtr::from_addr(0), 0).reader(),
+                remaining: 0,
+                pad_len: 0,
+                _marker: PhantomData,
+            });
+        }
+
+        let elem_size = size_of::<T>();
+        let stride = arr.stride as usize;
+        if stride < elem_size {
+            return Err(EINVAL);
+        }
+        let total_bytes = stride.checked_mul(count).ok_or(EINVAL)?;
+        let reader = UserSlice::new(UserPtr::from_addr(arr.array as usize), total_bytes).reader();
+
+        Ok(Self {
+            reader,
+            remaining: count,
+            pad_len: stride - elem_size,
+            _marker: PhantomData,
+        })
+    }
+
+    pub(crate) fn is_empty(&self) -> bool {
+        self.remaining == 0
+    }
+
+    /// Reads the next element and verifies trailing stride padding is zero.
+    fn read_next(&mut self) -> Result<T> {
+        let item: T = self.reader.read()?;
+        read_padding_zero(&mut self.reader, self.pad_len)?;
+        Ok(item)
+    }
+}
+
+impl<T: UapiArrayElem> Iterator for UserObjArray<T> {
+    type Item = Result<T>;
+
+    fn next(&mut self) -> Option<Self::Item> {
+        if self.remaining == 0 {
+            return None;
+        }
+        match self.read_next() {
+            Ok(item) => {
+                self.remaining -= 1;
+                Some(Ok(item))
+            }
+            Err(e) => {
+                self.remaining = 0;
+                Some(Err(e))
+            }
+        }
+    }
 }
 
 /// Validate a single `drm_panthor_vm_bind_op` at the ioctl entry, before the
@@ -596,36 +685,16 @@ impl TyrDrmFileData {
             .get_vm(vmbind.vm_id as usize)
             .ok_or(EINVAL)?;
 
-        if vmbind.ops.count == 0 {
+        let ops = UserObjArray::<VmBindOp>::new(vmbind.ops)?;
+        if ops.is_empty() {
             return Ok(0);
         }
 
-        static_assert!(
-            size_of::<uapi::drm_panthor_vm_bind_op>()
-                == offset_of!(uapi::drm_panthor_vm_bind_op, syncs)
-                    + size_of::<uapi::drm_panthor_obj_array>()
-        );
-        let min_size = offset_of!(uapi::drm_panthor_vm_bind_op, syncs)
-            + size_of::<uapi::drm_panthor_obj_array>();
-        let stride = vmbind.ops.stride as usize;
-        if stride < min_size {
-            return Err(EINVAL);
-        }
-
-        let count = vmbind.ops.count as usize;
-
-        let mut reader = UserSlice::new(
-            UserPtr::from_addr(vmbind.ops.array as usize),
-            stride.checked_mul(count).ok_or(EINVAL)?,
-        )
-        .reader();
-
         let mut awake = None;
 
-        for i in 0..count {
+        for (i, item) in ops.enumerate() {
             let res: Result = (|| {
-                let op: VmBindOp = reader.read()?;
-                read_padding_zero(&mut reader, stride - min_size)?;
+                let op = item?;
                 let type_mask = uapi::drm_panthor_vm_bind_op_flags_DRM_PANTHOR_VM_BIND_OP_TYPE_MASK;
                 let map_flags =
                     (uapi::drm_panthor_vm_bind_op_flags_DRM_PANTHOR_VM_BIND_OP_MAP_READONLY
@@ -715,37 +784,22 @@ impl TyrDrmFileData {
             .get_vm(vmbind.vm_id as usize)
             .ok_or(EINVAL)?;
 
-        if vmbind.ops.count == 0 {
+        let ops = UserObjArray::<VmBindOp>::new(vmbind.ops)?;
+        if ops.is_empty() {
             return Ok(0);
         }
-
-        let min_size = offset_of!(uapi::drm_panthor_vm_bind_op, syncs)
-            + size_of::<uapi::drm_panthor_obj_array>();
-        let stride = vmbind.ops.stride as usize;
-        if stride < min_size {
-            return Err(EINVAL);
-        }
-
-        let count = vmbind.ops.count as usize;
 
         if vm.is_unusable() {
             return Err(EINVAL);
         }
-
-        let mut reader = UserSlice::new(
-            UserPtr::from_addr(vmbind.ops.array as usize),
-            stride.checked_mul(count).ok_or(EINVAL)?,
-        )
-        .reader();
 
         // Validate every op before allocating job arrays or waking the GPU.
         // Grow lazily so an invalid op or inflated `count` fails without a
         // `count`-sized upfront allocation.
         let mut validated = KVVec::new();
         let mut has_vm_update = false;
-        for _ in 0..count {
-            let op: VmBindOp = reader.read()?;
-            read_padding_zero(&mut reader, stride - min_size)?;
+        for item in ops {
+            let op = item?;
             let op = op.validate_async(file, &vm)?;
             has_vm_update |= op.has_vm_update();
             validated.push(op, GFP_KERNEL | __GFP_NOWARN)?;
@@ -1038,29 +1092,15 @@ impl TyrDrmFileData {
         args: &mut uapi::drm_panthor_bo_sync,
         file: &TyrDrmFile,
     ) -> Result<u32> {
-        if args.ops.count == 0 {
+        let ops = UserObjArray::<BoSyncOp>::new(args.ops)?;
+        if ops.is_empty() {
             return Ok(0);
         }
 
-        let op_size = size_of::<uapi::drm_panthor_bo_sync_op>();
-        let stride = args.ops.stride as usize;
-        if stride < op_size {
-            return Err(EINVAL);
-        }
-
-        let count = args.ops.count as usize;
-
-        let mut reader = UserSlice::new(
-            UserPtr::from_addr(args.ops.array as usize),
-            stride.checked_mul(count).ok_or(EINVAL)?,
-        )
-        .reader();
-
         let dev = reg_data.pdev.as_ref();
 
-        for _ in 0..count {
-            let op: BoSyncOp = reader.read()?;
-            read_padding_zero(&mut reader, stride - op_size)?;
+        for item in ops {
+            let op = item?;
             let bo = gem::lookup_handle(file, op.0.handle)?;
             gem::sync(&bo, dev, op.0.type_, op.0.offset, op.0.size)?;
         }
@@ -1091,8 +1131,16 @@ impl TyrDrmFileData {
 #[repr(transparent)]
 struct VmBindOp(uapi::drm_panthor_vm_bind_op);
 
-// SAFETY: this struct is safe to be transmuted from a byte slice.
+// SAFETY: `VmBindOp` is `#[repr(transparent)]` over
+// `uapi::drm_panthor_vm_bind_op`, which contains only integer and
+// `drm_panthor_obj_array` fields with no interior mutability, so every bit
+// pattern is valid.
 unsafe impl FromBytes for VmBindOp {}
+
+impl UapiArrayElem for VmBindOp {
+    const MIN_SIZE: usize =
+        offset_of!(uapi::drm_panthor_vm_bind_op, syncs) + size_of::<uapi::drm_panthor_obj_array>();
+}
 
 #[repr(transparent)]
 struct BoSyncOp(uapi::drm_panthor_bo_sync_op);
@@ -1100,6 +1148,10 @@ struct BoSyncOp(uapi::drm_panthor_bo_sync_op);
 // SAFETY: `drm_panthor_bo_sync_op` is a C-repr POD with no padding holes
 // and no validity invariants on any field, so every bit pattern is valid.
 unsafe impl FromBytes for BoSyncOp {}
+
+impl UapiArrayElem for BoSyncOp {
+    const MIN_SIZE: usize = offset_of!(uapi::drm_panthor_bo_sync_op, size) + size_of::<u64>();
+}
 
 #[repr(transparent)]
 struct TimestampInfo(uapi::drm_panthor_timestamp_info);
@@ -1243,12 +1295,7 @@ impl VmBindOp {
         };
 
         let mut syncs = KVVec::new();
-        deps::append_syncops(
-            &mut syncs,
-            self.0.syncs.array,
-            self.0.syncs.count,
-            self.0.syncs.stride,
-        )?;
+        deps::append_syncops(&mut syncs, self.0.syncs)?;
 
         Ok(AsyncBindOp { kind, syncs })
     }

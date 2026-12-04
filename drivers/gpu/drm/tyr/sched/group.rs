@@ -1,9 +1,6 @@
 // SPDX-License-Identifier: GPL-2.0 or MIT
 
-use core::{
-    mem::offset_of,
-    num::NonZero, //
-};
+use core::num::NonZero;
 
 use kernel::{
     capability::{
@@ -58,7 +55,6 @@ use kernel::{
         msecs_to_jiffies,
         Delta, //
     },
-    uaccess::UserSlice,
     uapi,
     workqueue::{
         impl_has_work,
@@ -76,10 +72,10 @@ use crate::{
         TyrDrmRegistrationData, //
     },
     file::{
-        read_padding_zero,
         MemoryStats,
         Stats,
-        TyrDrmFile, //
+        TyrDrmFile,
+        UserObjArray, //
     },
     fw::{
         global::csg::Priority,
@@ -1372,29 +1368,11 @@ impl Pool {
             return Err(EINVAL);
         }
 
-        static_assert!(
-            size_of::<uapi::drm_panthor_queue_create>()
-                == offset_of!(uapi::drm_panthor_queue_create, ringbuf_size) + size_of::<u32>()
-        );
-        let min_size = offset_of!(uapi::drm_panthor_queue_create, ringbuf_size) + size_of::<u32>();
-        let stride = groupcreate.queues.stride as usize;
-        if stride < min_size {
-            return Err(EINVAL);
-        }
-
-        let mut reader = UserSlice::new(
-            UserPtr::from_addr(groupcreate.queues.array as usize),
-            stride
-                .checked_mul(groupcreate.queues.count as usize)
-                .ok_or(EINVAL)?,
-        )
-        .reader();
-
+        let queue_reader = UserObjArray::<QueueCreate>::new(groupcreate.queues)?;
         let mut queue_args = KVec::new();
 
-        for _ in 0..groupcreate.queues.count {
-            let queue: QueueCreate = reader.read()?;
-            read_padding_zero(&mut reader, stride - min_size)?;
+        for item in queue_reader {
+            let queue = item?;
             queue.validate()?;
             queue_args.push(queue, GFP_KERNEL)?;
         }
@@ -1466,9 +1444,7 @@ impl Pool {
 
         super::job::append_queue_submits(
             &mut queue_submits,
-            groupsubmit.queue_submits.array,
-            groupsubmit.queue_submits.count,
-            groupsubmit.queue_submits.stride,
+            groupsubmit.queue_submits,
             group.queue_count(),
         )?;
 
