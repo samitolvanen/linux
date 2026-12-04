@@ -39,6 +39,30 @@
 //! ```
 //!
 
+use crate::fw::region::{
+    CsControl,
+    CsInput,
+    CsOutput,
+    CsgControl,
+    CsgInput,
+    CsgOutput,
+    FwRegion,
+    GlbControl,
+    GlbInput,
+    GlbOutput, //
+};
+
+// Nominally tagged base types for the nine CSF firmware interface blocks.
+pub(in crate::fw) type GlbControlBlock = FwRegion<GlbControl, { glb::GLB_CONTROL_BLOCK_SIZE }>;
+pub(in crate::fw) type GlbInputBlock = FwRegion<GlbInput, { glb::GLB_INPUT_BLOCK_SIZE }, 8>;
+pub(in crate::fw) type GlbOutputBlock = FwRegion<GlbOutput, { glb::GLB_OUTPUT_BLOCK_SIZE }>;
+pub(in crate::fw) type CsgControlBlock = FwRegion<CsgControl, { csg::CSG_CONTROL_BLOCK_SIZE }>;
+pub(in crate::fw) type CsgInputBlock = FwRegion<CsgInput, { csg::CSG_INPUT_BLOCK_SIZE }, 8>;
+pub(in crate::fw) type CsgOutputBlock = FwRegion<CsgOutput, { csg::CSG_OUTPUT_BLOCK_SIZE }>;
+pub(in crate::fw) type CsControlBlock = FwRegion<CsControl, { cs::CS_CONTROL_BLOCK_SIZE }>;
+pub(in crate::fw) type CsInputBlock = FwRegion<CsInput, { cs::CS_KERNEL_INPUT_BLOCK_SIZE }, 8>;
+pub(in crate::fw) type CsOutputBlock = FwRegion<CsOutput, { cs::CS_KERNEL_OUTPUT_BLOCK_SIZE }, 8>;
+
 // Re-exports visible to the firmware module only. Most CSF interface
 // bitfields and helpers stay confined to `crate::fw::*`.
 pub(in crate::fw) use self::{
@@ -72,9 +96,7 @@ pub(in crate::fw) use self::{
             CS_STATUS_WAIT_SYNC_VALUE,
             CS_STATUS_WAIT_SYNC_VALUE_HI, //
         },
-        CS_CONTROL_BLOCK_SIZE,
-        CS_KERNEL_INPUT_BLOCK_SIZE,
-        CS_KERNEL_OUTPUT_BLOCK_SIZE, //
+        CS_CONTROL_BLOCK_SIZE, //
     },
     csg::{
         control::{
@@ -102,9 +124,7 @@ pub(in crate::fw) use self::{
             CSG_DB_ACK,
             CSG_IRQ_REQ, //
         },
-        CSG_CONTROL_BLOCK_SIZE,
-        CSG_INPUT_BLOCK_SIZE,
-        CSG_OUTPUT_BLOCK_SIZE, //
+        CSG_CONTROL_BLOCK_SIZE, //
     },
     glb::{
         control::{
@@ -128,10 +148,7 @@ pub(in crate::fw) use self::{
             GLB_DB_ACK, //
         },
         GlbState,
-        TimestampSource,
-        GLB_CONTROL_BLOCK_SIZE,
-        GLB_INPUT_BLOCK_SIZE,
-        GLB_OUTPUT_BLOCK_SIZE, //
+        TimestampSource, //
     },
     iface::FwInterface, //
 };
@@ -177,16 +194,28 @@ mod iface {
             Io,
             IoBackend,
             IoBase,
+            IoCapable,
+            IoLoc,
             SysMem,
             SysMemBackend, //
         },
+        mem::{
+            AsRepr,
+            AsReprMut, //
+        },
         prelude::*,
-        ptr::Alignable,
+        ptr::{
+            Alignable,
+            KnownSize, //
+        },
         sync::Arc, //
     };
 
     use crate::{
-        fw::region::FwBase,
+        fw::region::{
+            FwRegion,
+            HostWritable, //
+        },
         gem::BoData, //
     };
 
@@ -226,7 +255,7 @@ mod iface {
         }
     }
 
-    impl<T: ?Sized + FwBase> FwInterface<T> {
+    impl<Tag, const SIZE: usize, const ALIGN: usize> FwInterface<FwRegion<Tag, SIZE, ALIGN>> {
         /// Creates a new firmware interface wrapper at the specified MCU virtual address.
         ///
         /// Validates that the whole interface block is within the section's address range.
@@ -235,15 +264,14 @@ mod iface {
             vmap: &Arc<VMapOwned<BoData>>,
             va_range: &Range<u64>,
             shared_iface_addr: u64,
-        ) -> Result<FwInterface<T>> {
-            const_assert!(T::MIN_SIZE % 4 == 0);
+        ) -> Result<Self> {
+            const_assert!(SIZE % 4 == 0);
+            let min_align = FwRegion::<Tag, SIZE, ALIGN>::MIN_ALIGN;
 
             let shared_mem_start = va_range.start;
             let shared_mem_end = va_range.end;
 
-            let iface_end = shared_iface_addr
-                .checked_add(T::MIN_SIZE as u64)
-                .ok_or(EINVAL)?;
+            let iface_end = shared_iface_addr.checked_add(SIZE as u64).ok_or(EINVAL)?;
 
             if shared_iface_addr < shared_mem_start || iface_end > shared_mem_end {
                 dev_err!(
@@ -261,7 +289,7 @@ mod iface {
 
             // The check above covers the MCU address range. `as_view()` projects into the CPU
             // mapping, which needs its own bounds and alignment guarantee.
-            if offset.checked_add(T::MIN_SIZE).ok_or(EINVAL)? > vmap.size() {
+            if offset.checked_add(SIZE).ok_or(EINVAL)? > vmap.size() {
                 return Err(EINVAL);
             }
 
@@ -271,42 +299,65 @@ mod iface {
                 .cast::<u8>()
                 .wrapping_add(offset)
                 .addr();
-            if addr.align_down(T::MIN_ALIGN) != addr {
+            if addr.align_down(min_align) != addr {
                 dev_err!(
                     dev,
                     "FwInterface::new: interface at 0x{:x} is not {}-byte aligned\n",
                     shared_iface_addr,
-                    T::MIN_ALIGN.as_usize()
+                    min_align.as_usize()
                 );
                 return Err(EINVAL);
             }
 
             // INVARIANT: The block was checked against the size of `vmap` and its base address
-            // against `T::MIN_ALIGN`, and `T::MIN_SIZE` is a multiple of 4.
-            Ok(FwInterface {
+            // against `MIN_ALIGN`, and `SIZE` is a multiple of 4.
+            Ok(Self {
                 vmap: vmap.clone(),
                 offset,
                 target: PhantomData,
             })
         }
-    }
-
-    impl<'a, T: ?Sized + FwBase> IoBase<'a> for &'a FwInterface<T> {
-        type Backend = SysMemBackend;
-        type Target = T;
 
         #[inline]
-        fn as_view(self) -> SysMem<'a, T> {
+        fn as_view(&self) -> SysMem<'_, FwRegion<Tag, SIZE, ALIGN>> {
             let view = self.vmap.as_view();
             let base = view.as_ptr().cast::<u8>();
-            let ptr = T::ptr_from_parts(base.wrapping_add(self.offset), T::MIN_SIZE);
+            let ptr =
+                FwRegion::<Tag, SIZE, ALIGN>::ptr_from_parts(base.wrapping_add(self.offset), SIZE);
 
-            // SAFETY: `ptr_from_parts()` preserves the address, the provenance and the size it
-            // is given. By the type invariants that range lies within `view` and its base meets
-            // `T::MIN_ALIGN`. The mapping still has the base address and size they were checked
-            // against, since `VMap` exposes no way to change either and the size of a GEM object
-            // is fixed.
+            // SAFETY: `PhantomData<Tag>` is a 1-aligned ZST at offset 0 of a `repr(C, align(4))`
+            // struct whose trailing DST field is `[u8]`, so `ptr_from_parts()` preserves the
+            // address, provenance, and element count `SIZE`. By the type invariants that range
+            // lies within `view` and its base meets `MIN_ALIGN`. The mapping still has the base
+            // address and size they were checked against, since `VMap` exposes no way to change
+            // either and the size of a GEM object is fixed.
             unsafe { SysMemBackend::project_view(view, ptr) }
+        }
+
+        /// Reads a register belonging to this firmware interface block.
+        #[inline(always)]
+        pub(in crate::fw) fn read<R, L>(&self, location: L) -> R
+        where
+            R: AsReprMut,
+            L: IoLoc<FwRegion<Tag, SIZE, ALIGN>, R>,
+            SysMemBackend: IoCapable<R::Repr>,
+        {
+            self.as_view().read(location)
+        }
+    }
+
+    impl<Tag: HostWritable, const SIZE: usize, const ALIGN: usize>
+        FwInterface<FwRegion<Tag, SIZE, ALIGN>>
+    {
+        /// Writes a register belonging to this host-owned firmware interface block.
+        #[inline(always)]
+        pub(in crate::fw) fn write<R, L>(&self, location: L, value: R)
+        where
+            R: AsRepr,
+            L: IoLoc<FwRegion<Tag, SIZE, ALIGN>, R>,
+            SysMemBackend: IoCapable<R::Repr>,
+        {
+            self.as_view().write(location, value);
         }
     }
 }
@@ -444,14 +495,12 @@ mod glb {
     /// They allow Tyr to query global CSF interface capabilities and to
     /// retrieve the MCU's virtual addresses for the global input/output blocks.
     pub(super) mod control {
-        use super::GLB_CONTROL_BLOCK_SIZE;
-        use kernel::{
-            io::Region,
-            register, //
-        };
+        use kernel::register;
+
+        use super::super::GlbControlBlock;
 
         register! {
-            base: Region<GLB_CONTROL_BLOCK_SIZE>;
+            base: GlbControlBlock;
 
             /// Global interface version.
             pub GLB_VERSION(u32) @ 0x00 {
@@ -518,17 +567,16 @@ mod glb {
     /// These macros represent virtualized registers for the global input block.
     /// Only Tyr updates these registers; CSF has read-only access.
     pub(super) mod input {
-        use super::{
-            GlbState,
-            TimestampSource,
-            GLB_INPUT_BLOCK_SIZE, //
-        };
         use kernel::register;
 
-        use crate::fw::region::FwRegion;
+        use super::{
+            super::GlbInputBlock,
+            GlbState,
+            TimestampSource, //
+        };
 
         register! {
-            base: FwRegion<GLB_INPUT_BLOCK_SIZE>;
+            base: GlbInputBlock;
 
             /// Global request register.
             ///
@@ -740,18 +788,16 @@ mod glb {
     /// These macros represent virtualized registers for the global output block.
     /// Only the CSF updates registers in this area; Tyr has read-only access.
     pub(super) mod output {
+        use kernel::register;
+
         use super::{
+            super::GlbOutputBlock,
             GlbState,
-            HaltStatus,
-            GLB_OUTPUT_BLOCK_SIZE, //
-        };
-        use kernel::{
-            io::Region,
-            register, //
+            HaltStatus, //
         };
 
         register! {
-            base: Region<GLB_OUTPUT_BLOCK_SIZE>;
+            base: GlbOutputBlock;
 
             /// Global acknowledge register.
             ///
@@ -942,14 +988,12 @@ mod csg {
     /// This defines the register layout for a single CSG interface control block.
     /// Each CSG's control block is accessed by calculating its runtime offset.
     pub(super) mod control {
-        use super::CSG_CONTROL_BLOCK_SIZE;
-        use kernel::{
-            io::Region,
-            register, //
-        };
+        use kernel::register;
+
+        use super::super::CsgControlBlock;
 
         register! {
-            base: Region<CSG_CONTROL_BLOCK_SIZE>;
+            base: CsgControlBlock;
 
             /// CSG interface features.
             ///
@@ -1001,17 +1045,16 @@ mod csg {
     /// Only Tyr updates registers in this area. This area is used for control
     /// of a particular CSG.
     pub(super) mod input {
-        use super::{
-            CsgExecutionState,
-            CsgStateIrqMask,
-            CSG_INPUT_BLOCK_SIZE, //
-        };
         use kernel::register;
 
-        use crate::fw::region::FwRegion;
+        use super::{
+            super::CsgInputBlock,
+            CsgExecutionState,
+            CsgStateIrqMask, //
+        };
 
         register! {
-            base: FwRegion<CSG_INPUT_BLOCK_SIZE>;
+            base: CsgInputBlock;
 
             /// CSG request.
             ///
@@ -1222,17 +1265,15 @@ mod csg {
     /// Instances of this virtual register page are referenced by the
     /// GROUP_CONTROL_BLOCK.GROUP_OUTPUT_VA register.
     pub(super) mod output {
+        use kernel::register;
+
         use super::{
-            CsgExecutionState,
-            CSG_OUTPUT_BLOCK_SIZE, //
-        };
-        use kernel::{
-            io::Region,
-            register, //
+            super::CsgOutputBlock,
+            CsgExecutionState, //
         };
 
         register! {
-            base: Region<CSG_OUTPUT_BLOCK_SIZE>;
+            base: CsgOutputBlock;
 
             /// CSG acknowledge flags.
             ///
@@ -1666,14 +1707,12 @@ pub(super) mod cs {
     /// This defines the register layout for a single CS interface control block.
     /// Each CS's control block is accessed by calculating its runtime offset.
     pub(super) mod control {
-        use super::CS_CONTROL_BLOCK_SIZE;
-        use kernel::{
-            io::Region,
-            register, //
-        };
+        use kernel::register;
+
+        use super::super::CsControlBlock;
 
         register! {
-            base: Region<CS_CONTROL_BLOCK_SIZE>;
+            base: CsControlBlock;
 
             /// CS features.
             pub STREAM_FEATURES(u32) @ 0x00 {
@@ -1703,18 +1742,17 @@ pub(super) mod cs {
 
     /// CS_KERNEL_INPUT_BLOCK.
     pub(super) mod input {
-        use super::{
-            CsState,
-            CsStateIrqMask,
-            CS_KERNEL_INPUT_BLOCK_SIZE, //
-        };
         use kernel::register;
 
-        use crate::fw::region::FwRegion;
+        use super::{
+            super::CsInputBlock,
+            CsState,
+            CsStateIrqMask, //
+        };
 
         // Command stream control, kernel input area.
         register! {
-            base: FwRegion<CS_KERNEL_INPUT_BLOCK_SIZE>;
+            base: CsInputBlock;
 
             /// Command stream request flags.
             pub CS_REQ(u32) @ 0x00 {
@@ -1818,24 +1856,23 @@ pub(super) mod cs {
 
     /// CS_KERNEL_OUTPUT_BLOCK.
     pub(super) mod output {
+        use kernel::register;
+
+        use super::{
+            super::CsOutputBlock,
+            CsFatalExceptionType,
+            CsFaultExceptionType,
+            CsSbWaitSource,
+            CsState, //
+        };
         pub(crate) use super::{
             CsBlockedReason,
             CsWaitCondition, //
         };
-        use super::{
-            CsFatalExceptionType,
-            CsFaultExceptionType,
-            CsSbWaitSource,
-            CsState,
-            CS_KERNEL_OUTPUT_BLOCK_SIZE, //
-        };
-        use kernel::register;
-
-        use crate::fw::region::FwRegion;
 
         // Command stream control, kernel output area.
         register! {
-            base: FwRegion<CS_KERNEL_OUTPUT_BLOCK_SIZE>;
+            base: CsOutputBlock;
 
             /// Command stream acknowledge flags.
             pub CS_ACK(u32) @ 0x00 {

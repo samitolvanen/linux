@@ -8,10 +8,6 @@
 
 use kernel::{
     device::Device,
-    io::{
-        Io,
-        Region, //
-    },
     prelude::*,
     sync::barrier::{
         dma_mb,
@@ -26,6 +22,9 @@ use super::{
 };
 use crate::fw::{
     interfaces::{
+        CsgControlBlock,
+        CsgInputBlock,
+        CsgOutputBlock,
         FwInterface,
         CSG_ACK,
         CSG_ACK_IRQ_MASK,
@@ -33,15 +32,12 @@ use crate::fw::{
         CSG_ALLOW_FRAGMENT,
         CSG_ALLOW_OTHER,
         CSG_CONFIG,
-        CSG_CONTROL_BLOCK_SIZE,
         CSG_DB_ACK,
         CSG_DB_REQ,
         CSG_EP_REQ,
         CSG_EP_REQ2,
-        CSG_INPUT_BLOCK_SIZE,
         CSG_IRQ_ACK,
         CSG_IRQ_REQ,
-        CSG_OUTPUT_BLOCK_SIZE,
         CSG_PROTM_SUSPEND_BUF,
         CSG_REQ,
         CSG_SUSPEND_BUF,
@@ -54,7 +50,6 @@ use crate::fw::{
         GROUP_STREAM_STRIDE,
         GROUP_SUSPEND_SIZE, //
     },
-    region::FwRegion,
     CsDbMask,
     MAX_CS,
     MIN_CS, //
@@ -112,9 +107,9 @@ enum CsgInterfaceState {
 /// When enabled, a CSG Interface has input and output system memory interfaces.
 struct EnabledCsgInterface {
     /// Input block interface - driver writes CSG requests here.
-    csg_input: FwInterface<FwRegion<CSG_INPUT_BLOCK_SIZE>>,
+    csg_input: FwInterface<CsgInputBlock>,
     /// Output block interface - firmware writes CSG acknowledgements here.
-    csg_output: FwInterface<Region<CSG_OUTPUT_BLOCK_SIZE>>,
+    csg_output: FwInterface<CsgOutputBlock>,
     /// CSG features (read from GROUP_FEATURES).
     features: GROUP_FEATURES,
     /// Suspend buffer size (read from GROUP_SUSPEND_SIZE).
@@ -218,29 +213,14 @@ impl CsgInterface {
             .ok_or(EINVAL)?;
 
         // Create a bounded interface for this CSG's control block at the calculated address.
-        let csg_control = FwInterface::<Region<CSG_CONTROL_BLOCK_SIZE>>::new(
-            dev,
-            vmap,
-            va_range,
-            csg_control_va,
-        )?;
+        let csg_control = FwInterface::<CsgControlBlock>::new(dev, vmap, va_range, csg_control_va)?;
 
         // Read the input and output VAs from the CSG control block.
         let input_va = csg_control.read(GROUP_INPUT_VA).value().get();
-        let csg_input = FwInterface::<FwRegion<CSG_INPUT_BLOCK_SIZE>>::new(
-            dev,
-            vmap,
-            va_range,
-            input_va.into(),
-        )?;
+        let csg_input = FwInterface::<CsgInputBlock>::new(dev, vmap, va_range, input_va.into())?;
 
         let output_va = csg_control.read(GROUP_OUTPUT_VA).value().get();
-        let csg_output = FwInterface::<Region<CSG_OUTPUT_BLOCK_SIZE>>::new(
-            dev,
-            vmap,
-            va_range,
-            output_va.into(),
-        )?;
+        let csg_output = FwInterface::<CsgOutputBlock>::new(dev, vmap, va_range, output_va.into())?;
 
         // Read the runtime stride between CS control blocks.
         let cs_stride = csg_control.read(GROUP_STREAM_STRIDE).value().get() as usize;
@@ -396,10 +376,7 @@ impl CsgInterface {
     /// inner mutex.
     pub(in super::super) fn clone_req_ack_io(
         &self,
-    ) -> Result<(
-        FwInterface<FwRegion<CSG_INPUT_BLOCK_SIZE>>,
-        FwInterface<Region<CSG_OUTPUT_BLOCK_SIZE>>,
-    )> {
+    ) -> Result<(FwInterface<CsgInputBlock>, FwInterface<CsgOutputBlock>)> {
         let enabled = match &self.state {
             CsgInterfaceState::Enabled(e) => e,
             CsgInterfaceState::Disabled => return Err(EINVAL),
