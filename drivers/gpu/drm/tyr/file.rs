@@ -740,9 +740,10 @@ impl TyrDrmFileData {
             None
         };
 
+        let size = usize::try_from(bocreate.size).map_err(|_| EINVAL)?;
         let bo = gem::new_bo(
             ddev,
-            bocreate.size as usize,
+            size,
             bocreate.flags,
             ddev.coherent,
             exclusive_vm.as_deref(),
