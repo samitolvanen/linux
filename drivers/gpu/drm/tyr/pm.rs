@@ -226,7 +226,7 @@ fn resume(data: Option<&TyrPmPayload>) -> Result {
         // reload instead of the fast resident-section reboot.
         let pending_reset = tdev.reset.claim_pending();
 
-        let hw = if pending_reset || reg_data.fw.needs_reload() {
+        let hw = if pending_reset.is_some() || reg_data.fw.needs_reload() {
             resume_hw_components(tdev, reg_data, true)
         } else {
             resume_hw_components(tdev, reg_data, false).or_else(|e| {
@@ -239,8 +239,8 @@ fn resume(data: Option<&TyrPmPayload>) -> Result {
             })
         };
 
-        if pending_reset {
-            tdev.reset.complete_claimed();
+        if let Some(claimed) = pending_reset {
+            claimed.complete();
         }
 
         if let Err(e) = hw {
@@ -249,14 +249,14 @@ fn resume(data: Option<&TyrPmPayload>) -> Result {
 
         // A request recorded during the reboot arrived after the earlier
         // claim, so no worker will pick it up. Complete it before the rebind.
-        if tdev.reset.claim_pending() {
+        if let Some(claimed) = tdev.reset.claim_pending() {
             let reset_res = if tdev.is_unusable() {
                 Ok(())
             } else {
                 let gate = tdev.reset.hw_gate();
                 reset::run_hw_reset(tdev, reg_data, &gate)
             };
-            tdev.reset.complete_claimed();
+            claimed.complete();
 
             if let Err(e) = reset_res {
                 return Err(fail_resume(tdev, reg_data, e));
