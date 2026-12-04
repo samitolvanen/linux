@@ -132,6 +132,69 @@ struct AddressSpaceConfig {
     memattr: u64,
 }
 
+impl AddressSpaceConfig {
+    /// Computes the immutable hardware configuration for a VM page table.
+    fn new(page_table: &DevresPageTable, va_bits: u32, coherent: bool) -> Result<Self> {
+        let pt = page_table.try_access().ok_or(ENODEV)?;
+        // The hardware computes the valid input address range as:
+        //   INA_BITS_VALID = min(HW_INA_BITS, 55 - INA_BITS)
+        // To configure our desired va_bits, we solve for INA_BITS:
+        //   INA_BITS = 55 - va_bits
+        // This assumes HW_INA_BITS (hardware capability) >= va_bits.
+        let field = 55u64.checked_sub(u64::from(va_bits)).ok_or(EINVAL)?;
+        let ina_bits =
+            match mmu_as_control::InaBits::try_from(Bounded::try_new(field).ok_or(EINVAL)?)? {
+                mmu_as_control::InaBits::Reset => return Err(EINVAL),
+                bits => bits,
+            };
+
+        let mut transcfg = mmu_as_control::TRANSCFG::zeroed()
+            .with_ptw_memattr(mmu_as_control::PtwMemattr::WriteBack)
+            .with_r_allocate(true)
+            .with_mode(mmu_as_control::AddressSpaceMode::Aarch64_4K)
+            .with_ina_bits(ina_bits);
+
+        if coherent {
+            transcfg = transcfg.with_ptw_sh(mmu_as_control::PtwShareability::OuterShareable);
+        }
+
+        Ok(Self {
+            transcfg: transcfg.into_raw(),
+            // SAFETY: The SlotManager holds an `Arc<VmAsData>` as SlotData while this
+            // TTBR is programmed and stores that Arc in the active slot before
+            // returning. Eviction flushes and disables the slot before releasing
+            // the Arc. A failed eviction leaves the slot holding it until a
+            // completed reset or a power cycle clears the slot, or unbind
+            // halts the GPU. The page table is otherwise freed only at
+            // unbind, where the driver core drops the driver's private data
+            // before releasing devres resources, so `Firmware::drop()` stops
+            // the MCU first.
+            transtab: unsafe { pt.ttbr() },
+            memattr: MEMATTR::from_mair(pt.mair(), coherent).into_raw(),
+        })
+    }
+}
+
+/// Proof that `VmAsData::op_lock` is held for a specific VM, granting access
+/// to its page table and authorizing MMU update operations on that VM.
+#[must_use = "the op lock is released when the guard is dropped"]
+pub(crate) struct VmOpGuard<'a> {
+    vm_as_data: &'a VmAsData,
+    page_table: MutexGuard<'a, DevresPageTable>,
+}
+
+impl<'a> VmOpGuard<'a> {
+    /// Returns the VM address-space data covered by this guard.
+    pub(super) fn vm_as_data(&self) -> &'a VmAsData {
+        self.vm_as_data
+    }
+
+    /// Returns the page table guarded by `op_lock`.
+    pub(crate) fn page_table(&self) -> &DevresPageTable {
+        &self.page_table
+    }
+}
+
 /// Virtual memory (VM) address space data for use in MMU operations.
 #[pin_data]
 pub(crate) struct VmAsData {
@@ -145,12 +208,8 @@ pub(crate) struct VmAsData {
     /// and becomes reclaimable once the last group unbinds.
     as_active_users: LockedBy<u32, AsSlotManager>,
 
-    /// Virtual address bits for this address space.
-    va_bits: u8,
-
-    /// True if the device is DMA-coherent. Drives the coherent
-    /// page-table walks and the CPU inner-shareable MEMATTR encoding.
-    coherent: bool,
+    /// Immutable hardware register values programmed when binding this VM to an AS slot.
+    as_config: AddressSpaceConfig,
 
     /// Set by the MMU IRQ handler when this AS slot took a page fault
     /// the in-kernel handler could not service. The scheduler reads it
@@ -158,17 +217,13 @@ pub(crate) struct VmAsData {
     pub(crate) unhandled_fault: Atomic<bool>,
 
     /// Serializes page-table update spans on this VM against hardware
-    /// residency changes, so the GPU never translates against a page
-    /// table that is being modified.
+    /// residency changes, guarding the page table so the GPU never
+    /// translates against one that is being modified.
     #[pin]
-    op_lock: Mutex<()>,
+    op_lock: Mutex<DevresPageTable>,
 
     /// Provides the memory backing the page tables of this VM.
     pub(crate) pt_allocator: Arc<PtAllocator>,
-
-    /// The page table which maps GPU virtual addresses to physical addresses for this VM.
-    #[pin]
-    pub(crate) page_table: DevresPageTable,
 }
 
 impl VmAsData {
@@ -189,19 +244,18 @@ impl VmAsData {
         };
 
         let pt_allocator = Arc::pin_init(PtAllocator::new(), GFP_KERNEL)?;
-        let page_table_init =
-            IoPageTable::new_devres_with_alloc(dev, pt_config, pt_allocator.clone());
+        let page_table: DevresPageTable =
+            IoPageTable::new_devres_with_alloc(dev, pt_config, pt_allocator.clone())?;
+        let as_config = AddressSpaceConfig::new(&page_table, va_bits, coherent)?;
 
         Ok(try_pin_init!(Self {
             as_seat: LockedBy::new(&mmu.as_manager, Seat::NoSeat),
             as_active_users: LockedBy::new(&mmu.as_manager, 0),
-            va_bits: va_bits as u8,
-            coherent,
+            as_config,
             unhandled_fault: Atomic::new(false),
-            op_lock <- new_mutex!(()),
+            op_lock <- new_mutex!(page_table),
             pt_allocator,
-            page_table <- page_table_init,
-        }? Error))
+        }))
     }
 
     /// Acquires the per-VM operation lock that guards page-table update
@@ -209,55 +263,18 @@ impl VmAsData {
     ///
     /// Lock order `{csg_slot_manager or gpuvm_unique} > vm op_lock >
     /// hw_gate read > as_manager`.
-    pub(crate) fn lock_ops(&self) -> MutexGuard<'_, ()> {
-        self.op_lock.lock()
+    pub(crate) fn lock_ops(&self) -> VmOpGuard<'_> {
+        VmOpGuard {
+            vm_as_data: self,
+            page_table: self.op_lock.lock(),
+        }
     }
 
     /// Tries to acquire the per-VM operation lock without waiting.
-    pub(crate) fn try_lock_ops(&self) -> Option<MutexGuard<'_, ()>> {
-        self.op_lock.try_lock()
-    }
-
-    /// Computes the hardware configuration for this address space.
-    fn as_config(&self) -> Result<AddressSpaceConfig> {
-        let pt = self.page_table.try_access().ok_or(ENODEV)?;
-        // The hardware computes the valid input address range as:
-        //   INA_BITS_VALID = min(HW_INA_BITS, 55 - INA_BITS)
-        // To configure our desired va_bits, we solve for INA_BITS:
-        //   INA_BITS = 55 - va_bits
-        // This assumes HW_INA_BITS (hardware capability) >= va_bits.
-        let field = 55u64.checked_sub(self.va_bits.into()).ok_or(EINVAL)?;
-        let ina_bits =
-            match mmu_as_control::InaBits::try_from(Bounded::try_new(field).ok_or(EINVAL)?)? {
-                mmu_as_control::InaBits::Reset => return Err(EINVAL),
-                bits => bits,
-            };
-
-        let mut transcfg = mmu_as_control::TRANSCFG::zeroed()
-            .with_ptw_memattr(mmu_as_control::PtwMemattr::WriteBack)
-            .with_r_allocate(true)
-            .with_mode(mmu_as_control::AddressSpaceMode::Aarch64_4K)
-            .with_ina_bits(ina_bits);
-
-        if self.coherent {
-            transcfg = transcfg.with_ptw_sh(mmu_as_control::PtwShareability::OuterShareable);
-        }
-
-        let transcfg = transcfg.into_raw();
-
-        Ok(AddressSpaceConfig {
-            transcfg,
-            // SAFETY: The SlotManager holds an `Arc<VmAsData>` as SlotData while this
-            // TTBR is programmed and stores that Arc in the active slot before
-            // returning. Eviction flushes and disables the slot before releasing
-            // the Arc. A failed eviction leaves the slot holding it until a
-            // completed reset or a power cycle clears the slot, or unbind
-            // halts the GPU. The page table is otherwise freed only at
-            // unbind, where the driver core drops the driver's private data
-            // before releasing devres resources, so `Firmware::drop()` stops
-            // the MCU first.
-            transtab: unsafe { pt.ttbr() },
-            memattr: MEMATTR::from_mair(pt.mair(), self.coherent).into_raw(),
+    pub(crate) fn try_lock_ops(&self) -> Option<VmOpGuard<'_>> {
+        Some(VmOpGuard {
+            vm_as_data: self,
+            page_table: self.op_lock.try_lock()?,
         })
     }
 }
@@ -767,8 +784,7 @@ impl SlotOperations<MAX_AS> for AddressSpaceManager {
 
     /// Activates a VM in a hardware slot.
     fn activate(&mut self, slot_idx: usize, slot_data: &Self::SlotData) -> Result {
-        let as_config = slot_data.as_config()?;
-        self.as_enable(slot_idx, &as_config)
+        self.as_enable(slot_idx, &slot_data.as_config)
     }
 
     /// Evicts a VM from a hardware slot.

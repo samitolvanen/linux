@@ -139,7 +139,10 @@ use crate::{
     gpu::GpuInfo,
     heap,
     mmu::{
-        address_space::VmAsData,
+        address_space::{
+            VmAsData,
+            VmOpGuard, //
+        },
         Mmu, //
     },
     pool::Pool as ObjectPool,
@@ -763,12 +766,13 @@ pub(crate) struct PtUpdateContext<'ctx> {
 
     /// Held for the whole update, so the reset worker drains it before
     /// wiping the hardware that the flush on drop polls.
-    _hw: HwReadGuard<'ctx>,
+    hw: HwReadGuard<'ctx>,
 
     /// Serializes this span against hardware residency changes on the VM
-    /// for its whole life. Declared after `_hw` so the op lock is released
-    /// after the gate read, reversing the acquisition order.
-    _op_lock: MutexGuard<'ctx, ()>,
+    /// for its whole life and grants access to its page table. Declared after
+    /// `hw` so the op lock is released after the gate read, reversing the
+    /// acquisition order.
+    op_lock: VmOpGuard<'ctx>,
 }
 
 impl<'ctx> PtUpdateContext<'ctx> {
@@ -808,10 +812,10 @@ impl<'ctx> PtUpdateContext<'ctx> {
         region: Range<u64>,
         op_type: PtOpType<'ctx>,
         resources: &'ctx mut VmOpResources,
-        _op_lock: MutexGuard<'ctx, ()>,
-        _hw: HwReadGuard<'ctx>,
+        op_lock: VmOpGuard<'ctx>,
+        hw: HwReadGuard<'ctx>,
     ) -> Result<PtUpdateContext<'ctx>> {
-        vm.mmu.start_vm_update(&vm.as_data, &region)?;
+        vm.mmu.start_vm_update(&op_lock, &hw, &region)?;
         vm.as_data
             .pt_allocator
             .set_reserve(core::mem::take(&mut resources.pt_reserve));
@@ -822,8 +826,8 @@ impl<'ctx> PtUpdateContext<'ctx> {
             op_type,
             resources,
             removed: RemovedVas::default(),
-            _hw,
-            _op_lock,
+            hw,
+            op_lock,
         })
     }
 
@@ -833,8 +837,8 @@ impl<'ctx> PtUpdateContext<'ctx> {
     }
 
     /// Returns the page table.
-    fn pt(&self) -> &'ctx pt_alloc::DevresPageTable {
-        &self.vm.as_data.page_table
+    fn pt(&self) -> &pt_alloc::DevresPageTable {
+        self.op_lock.page_table()
     }
 
     /// Finds one of our pre-allocated VAs.
@@ -875,7 +879,9 @@ impl<'ctx> PtUpdateContext<'ctx> {
     fn extend_lock(&mut self, region: Range<u64>) -> Result {
         let union = self.region.start.min(region.start)..self.region.end.max(region.end);
         if union.start < self.region.start || union.end > self.region.end {
-            self.vm.mmu.extend_vm_update(&self.vm.as_data, &union)?;
+            self.vm
+                .mmu
+                .extend_vm_update(&self.op_lock, &self.hw, &union)?;
             self.region = union;
         }
         Ok(())
@@ -884,10 +890,10 @@ impl<'ctx> PtUpdateContext<'ctx> {
 
 impl Drop for PtUpdateContext<'_> {
     fn drop(&mut self) {
-        if let Err(e) = self
-            .vm
-            .mmu
-            .end_vm_update(&self.vm.as_data, &self.region, &mut self.removed)
+        if let Err(e) =
+            self.vm
+                .mmu
+                .end_vm_update(&self.op_lock, &self.hw, &self.region, &mut self.removed)
         {
             dev_err!(self.dev(), "Failed to end VM update {:?}", e);
         }
@@ -927,7 +933,7 @@ impl GpuVmData {
             span.start.min(region.start)..span.end.max(region.end)
         };
         context.vm.mark_unusable();
-        context.vm.disable_as();
+        context.vm.disable_as(&context.op_lock, &context.hw);
     }
 
     /// Unmaps `region` from the page table, marking the VM unusable on failure.
@@ -1806,9 +1812,9 @@ impl VmExec {
     /// space.
     fn declare_unusable(&self) {
         if self.mark_unusable() {
-            let _op = self.as_data.lock_ops();
-            let _hw = self.mmu.begin_hw_access();
-            self.disable_as();
+            let op = self.as_data.lock_ops();
+            let hw = self.mmu.begin_hw_access();
+            self.disable_as(&op, &hw);
         }
     }
 
@@ -1821,14 +1827,12 @@ impl VmExec {
     }
 
     /// Disables the address space of this unusable VM.
-    ///
-    /// The caller holds the op lock and a `begin_hw_access()` guard.
-    fn disable_as(&self) {
+    fn disable_as(&self, op: &VmOpGuard<'_>, hw: &HwReadGuard<'_>) {
         if !self.must_disable_as() {
             return;
         }
 
-        if let Err(e) = self.mmu.disable_vm(&self.as_data) {
+        if let Err(e) = self.mmu.disable_vm(op, hw) {
             dev_err!(self.dev(), "Failed to disable unusable VM: {:?}\n", e);
         }
     }
