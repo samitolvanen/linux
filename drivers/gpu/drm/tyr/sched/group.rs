@@ -1402,16 +1402,13 @@ impl Pool {
         let group = Group::create(ddev, reg_data, file, groupcreate, queue_args)?;
         let reservation = self.0.reserve()?;
 
-        if let Err(e) = ddev.with_locked_scheduler(|sched| {
+        ddev.with_locked_scheduler(|sched| {
             if ddev.is_unusable() {
                 return Err(ENODEV);
             }
 
             sched.add_group(group.clone())
-        }) {
-            reservation.release();
-            return Err(e);
-        }
+        })?;
 
         groupcreate.group_handle = reservation.store(group)? as u32;
         Ok(())
