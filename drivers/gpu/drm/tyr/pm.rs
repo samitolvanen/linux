@@ -394,13 +394,6 @@ impl TyrDrmDeviceData {
         self.pm_context().is_some_and(|ctx| ctx.suspended())
     }
 
-    /// Returns whether the recorded runtime PM state is active, i.e. the
-    /// device is powered with no transition in flight. `true` before the
-    /// end of probe, when the device is still powered.
-    pub(crate) fn pm_active(&self) -> bool {
-        self.pm_context().is_none_or(|ctx| ctx.active())
-    }
-
     /// Returns whether the runtime PM callbacks have the device powered down.
     pub(crate) fn pm_powered_down(&self) -> bool {
         self.pm_powered_down.load(Acquire)
@@ -474,5 +467,25 @@ impl TyrDrmDeviceData {
         self.pm_context()
             .map(|ctx| ctx.get(PMProfile::new().auto()))
             .transpose()
+    }
+
+    /// Synchronously resumes the device when runtime PM is registered and
+    /// returns an `ActiveDevice` token, or `ENODEV` if the device has been
+    /// powered down or unbind refuses the resume.
+    ///
+    /// Both calling this method and dropping the returned `ActiveDevice` may
+    /// sleep because the underlying runtime PM request omits `RPM_ASYNC`. Do
+    /// not call or drop it in atomic context or inside a dma-fence signaling
+    /// section.
+    pub(crate) fn pm_get_sync(&self) -> Result<ActiveDevice> {
+        let scope = self
+            .pm_context()
+            .map(|ctx| ctx.get(PMProfile::new().auto()))
+            .transpose()
+            .map_err(|e| if self.unbinding() { ENODEV } else { e })?;
+        if self.pm_powered_down() {
+            return Err(ENODEV);
+        }
+        Ok(ActiveDevice { _scope: scope })
     }
 }
