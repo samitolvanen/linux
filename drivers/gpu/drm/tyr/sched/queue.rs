@@ -366,34 +366,33 @@ impl QueueData {
     /// `<= up_to_seqno`. Each fence signals under `pending_submit_fences`,
     /// so concurrent drains signal in seqno order.
     ///
-    /// `on_drain` sees each entry between its fence signal and the head
-    /// advance, under the pending-submit-fences spinlock, so it must not sleep.
+    /// `on_drain` receives each entry's profiling slot between its fence
+    /// signal and the head advance, under the pending-submit-fences spinlock,
+    /// so it must not sleep.
     fn signal_submit_fences_up_to(
         &self,
         up_to_seqno: u64,
         result: Result,
-        mut on_drain: impl FnMut(&PendingSubmitFence),
+        mut on_drain: impl FnMut(Option<ProfilingSlot>),
     ) {
         loop {
             let _section = SignallingSection::begin();
             let mut pending = self.pending_submit_fences.lock();
-            let head = pending.head;
-            let Some(entry) = pending.vec.get_mut(head) else {
-                Self::maybe_truncate_pending(&mut pending);
+            let Some(entry) = pending.live_slice().first() else {
+                pending.maybe_truncate();
                 break;
             };
             if entry.done_seqno > up_to_seqno {
-                Self::maybe_truncate_pending(&mut pending);
+                pending.maybe_truncate();
                 break;
             }
+            let fence_seqno = entry.fence_seqno;
             let timed = entry.is_timed();
-            let taken = entry.take_fence(result);
-            if let Some((fence_seqno, result)) = taken {
-                self.job_queue
-                    .complete_jobs_up_to_seqno(fence_seqno, result);
-            }
-            on_drain(entry);
-            pending.head = head + 1;
+            let (profiling, result) = entry.completion(result);
+            self.job_queue
+                .complete_jobs_up_to_seqno(fence_seqno, result);
+            on_drain(profiling);
+            pending.head += 1;
             if timed {
                 self.start_head_timeout(&mut pending);
             }
@@ -437,109 +436,6 @@ impl QueueData {
         group.accumulate_fdinfo(cycles, time);
     }
 
-    /// Compacts the drained prefix away once `head` reaches
-    /// `max(len / 2, 16)`, or once `head` is non-zero in a full vec so that
-    /// `push_submit_fence` finds a free slot.
-    ///
-    /// Must preserve `vec.capacity()`, which bounds the submitted jobs whose
-    /// fences have not drained yet. `KVec::retain` shifts surviving entries
-    /// in place and only adjusts `len`, leaving the underlying allocation
-    /// intact.
-    fn maybe_truncate_pending(pending: &mut PendingFences) {
-        let len = pending.vec.len();
-        let threshold = if len == pending.vec.capacity() {
-            1
-        } else {
-            core::cmp::max(len / 2, 16)
-        };
-        if pending.head < threshold {
-            return;
-        }
-        let drop_count = pending.head;
-        let mut i = 0usize;
-        pending.vec.retain(|_| {
-            let keep = i >= drop_count;
-            i += 1;
-            keep
-        });
-        pending.head = 0;
-    }
-
-    /// Pushes the job with fence sequence number `fence_seqno` into the
-    /// pending list.
-    ///
-    /// Every entry is a job that holds at least one of the queue's credits,
-    /// and the vec has room for as many entries as the queue has credits, so
-    /// the push does not fail. It must not sleep or allocate under the
-    /// pending-submit-fences spinlock.
-    ///
-    /// Returns the profiling sample slot assigned to the job, if
-    /// `profiling_mask` enables sampling.
-    fn push_submit_fence(
-        &self,
-        done_seqno: u64,
-        ringbuf_range: Range<u64>,
-        fence_seqno: u64,
-        error: Option<Error>,
-        baseline_suspend: Delta,
-        profiling_mask: u32,
-    ) -> Option<u32> {
-        let mut pending = self.pending_submit_fences.lock();
-        Self::push_locked(
-            &mut pending,
-            done_seqno,
-            ringbuf_range,
-            fence_seqno,
-            error,
-            baseline_suspend,
-            profiling_mask,
-        )
-    }
-
-    fn push_locked(
-        pending: &mut PendingFences,
-        done_seqno: u64,
-        ringbuf_range: Range<u64>,
-        fence_seqno: u64,
-        error: Option<Error>,
-        baseline_suspend: Delta,
-        profiling_mask: u32,
-    ) -> Option<u32> {
-        Self::maybe_truncate_pending(pending);
-        let profiling_slot = (profiling_mask != 0).then_some(pending.next_profiling_slot);
-        // A sync-only job pushed after a CS fault failed the job it completes
-        // with takes the same error.
-        let fault = pending
-            .fault
-            .filter(|(seqno, _)| *seqno == done_seqno)
-            .map(|(_, err)| err);
-        let pending_fence = PendingSubmitFence {
-            done_seqno,
-            ringbuf_range,
-            profiling_slot: profiling_slot.unwrap_or(0),
-            profiling_mask,
-            fence: Some(fence_seqno),
-            error: error.or(fault),
-            unpushed: error.is_some(),
-            started: Instant::<Monotonic>::now(),
-            baseline_suspend,
-        };
-
-        if pending.vec.push_within_capacity(pending_fence).is_err() {
-            pr_warn_once!("queue pending-fence vec is full\n");
-            return None;
-        }
-        if let Some(slot) = profiling_slot {
-            let next = slot + 1;
-            pending.next_profiling_slot = if next < pending.profiling_slot_count {
-                next
-            } else {
-                0
-            };
-        }
-        profiling_slot
-    }
-
     /// Signals the job with fence sequence number `fence_seqno`, which was
     /// never pushed, with `err`. While an older pending fence is live, it
     /// is queued behind that one with `err` instead, so the queue signals
@@ -547,17 +443,7 @@ impl QueueData {
     fn signal_unpushed_fence(&self, fence_seqno: u64, err: Error) {
         let _section = SignallingSection::begin();
         let mut pending = self.pending_submit_fences.lock();
-        let head = pending.head;
-        if pending.vec.iter().skip(head).any(|e| e.fence.is_some()) {
-            Self::push_locked(
-                &mut pending,
-                self.next_seqno(),
-                0..0,
-                fence_seqno,
-                Some(err),
-                Delta::ZERO,
-                0,
-            );
+        if pending.push_unpushed_if_live(fence_seqno, err) {
             return;
         }
         self.job_queue
@@ -569,42 +455,41 @@ impl QueueData {
     pub(super) fn fail_submit_fence(&self, done_seqno: u64, err: Error) {
         let _section = SignallingSection::begin();
         let mut pending = self.pending_submit_fences.lock();
-        let head = pending.head;
-        let mut older_live = false;
-        let mut signaled = None;
-        for idx in head..pending.vec.len() {
-            let Some(entry) = pending.vec.get_mut(idx) else {
-                break;
-            };
-            if entry.done_seqno == done_seqno && entry.fence.is_some() {
-                entry.profiling_mask = 0;
-                if older_live {
-                    entry.error = Some(err);
-                } else if let Some(fence_seqno) = entry.fence.take() {
-                    self.job_queue
-                        .complete_jobs_up_to_seqno(fence_seqno, Err(err));
-                    signaled = Some((idx, !entry.unpushed));
-                }
-                break;
-            }
-            older_live |= entry.fence.is_some();
+        let Some((rel_idx, entry)) = pending
+            .live_slice_mut()
+            .iter_mut()
+            .enumerate()
+            .find(|(_, entry)| entry.done_seqno == done_seqno)
+        else {
+            return;
+        };
+        if let PendingKind::Pushed { profiling, .. } = &mut entry.kind {
+            *profiling = None;
         }
-        // No entry before a signaled one is live, so drain them all. An
-        // entry left behind would hold a slot after the job's credit has
-        // come back.
-        if let Some((idx, timed)) = signaled {
-            pending.head = idx + 1;
+        if rel_idx == 0 {
+            let fence_seqno = entry.fence_seqno;
+            let timed = entry.is_timed();
+            let (_, result) = entry.completion(Err(err));
+            self.job_queue
+                .complete_jobs_up_to_seqno(fence_seqno, result);
+            pending.head += 1;
             if timed {
                 self.start_head_timeout(&mut pending);
             }
+            return;
+        }
+        match &mut entry.kind {
+            PendingKind::Pushed { error, .. } | PendingKind::SyncOnly { error } => {
+                *error = Some(err);
+            }
+            PendingKind::Unpushed { .. } => {}
         }
     }
 
     /// Starts the job timeout of the oldest timed entry of `pending`, after
     /// the caller drained the one ahead of it.
     fn start_head_timeout(&self, pending: &mut PendingFences) {
-        let head = pending.head;
-        let Some(entry) = pending.vec.iter_mut().skip(head).find(|e| e.is_timed()) else {
+        let Some(entry) = pending.live_slice_mut().iter_mut().find(|e| e.is_timed()) else {
             return;
         };
         let (accumulated, in_flight_since) = self.suspend_snapshot();
@@ -634,12 +519,12 @@ impl QueueData {
     pub(in crate::sched) fn complete_submit_fences(&self, group: &Group, syncobj_seqno: u64) {
         // No sample may be read before the sync object that marks it complete.
         dma_mb(Read);
-        self.signal_submit_fences_up_to(syncobj_seqno, Ok(()), |entry| {
-            if entry.profiling_mask != 0 {
+        self.signal_submit_fences_up_to(syncobj_seqno, Ok(()), |profiling| {
+            if let Some(sample) = profiling {
                 // Read the sample before the head advance lets its slot be
                 // reassigned.
-                let sample = self.read_profiling_sample(entry.profiling_slot);
-                Self::accumulate_profiling_sample(group, sample, entry.profiling_mask);
+                let data = self.read_profiling_sample(sample.slot);
+                Self::accumulate_profiling_sample(group, data, sample.mask);
             }
         });
     }
@@ -654,20 +539,27 @@ impl QueueData {
     /// in-order drain signals the fences once the job retires.
     pub(in crate::sched) fn fail_job_at_extract(&self, extract: u64, err: Error) {
         let mut pending = self.pending_submit_fences.lock();
-        let head = pending.head;
         let Some(done_seqno) = pending
-            .vec
+            .live_slice()
             .iter()
-            .skip(head)
-            .find(|entry| entry.ringbuf_range.contains(&extract))
+            .find(|entry| match &entry.kind {
+                PendingKind::Pushed { ringbuf_range, .. } => ringbuf_range.contains(&extract),
+                PendingKind::SyncOnly { .. } | PendingKind::Unpushed { .. } => false,
+            })
             .map(|entry| entry.done_seqno)
         else {
             return;
         };
         pending.fault = Some((done_seqno, err));
-        for entry in pending.vec.iter_mut().skip(head) {
-            if entry.done_seqno == done_seqno && entry.fence.is_some() && !entry.unpushed {
-                entry.error = Some(err);
+        for entry in pending.live_slice_mut() {
+            if entry.done_seqno != done_seqno {
+                continue;
+            }
+            match &mut entry.kind {
+                PendingKind::Pushed { error, .. } | PendingKind::SyncOnly { error } => {
+                    *error = Some(err);
+                }
+                PendingKind::Unpushed { .. } => {}
             }
         }
     }
@@ -791,8 +683,7 @@ impl QueueData {
 
         let (done_seqno, started, baseline_suspend) = {
             let pending = self.pending_submit_fences.lock();
-            let head = pending.head;
-            let entry = pending.vec.iter().skip(head).find(|e| e.is_timed())?;
+            let entry = pending.live_slice().iter().find(|e| e.is_timed())?;
             (entry.done_seqno, entry.started, entry.baseline_suspend)
         };
 
@@ -931,14 +822,9 @@ impl QueueData {
                     .complete_jobs_up_to_seqno(fence_seqno, Ok(()));
                 return Ok(None);
             }
-            self.push_submit_fence(
-                done_seqno,
-                0..0,
-                fence_seqno,
-                None,
-                baseline,
-                job.profiling_mask,
-            );
+            self.pending_submit_fences
+                .lock()
+                .push_sync_only(done_seqno, fence_seqno, baseline);
             job.group.arm_timeout();
             return Ok(Some(done_seqno));
         }
@@ -966,11 +852,10 @@ impl QueueData {
         // Jobs run one at a time in submit order, so the seqnos follow the
         // ring.
         let done_seqno = self.claim_seqno();
-        let profiling_slot = self.push_submit_fence(
+        let profiling_slot = self.pending_submit_fences.lock().push_pushed(
             done_seqno,
             ringbuf_range.clone(),
             fence_seqno,
-            None,
             baseline,
             job.profiling_mask,
         );
@@ -1240,33 +1125,41 @@ pub(crate) struct CachedBo {
     pub(crate) offset: usize,
 }
 
+/// Profiling slot assignment for a pushed command-stream job.
+#[derive(Clone, Copy)]
+struct ProfilingSlot {
+    slot: u32,
+    mask: u32,
+}
+
+/// Discriminates pushed, sync-only, and unpushed pending fence entries.
+enum PendingKind {
+    Pushed {
+        ringbuf_range: Range<u64>,
+        profiling: Option<ProfilingSlot>,
+        error: Option<Error>,
+    },
+    SyncOnly {
+        error: Option<Error>,
+    },
+    Unpushed {
+        error: Error,
+    },
+}
+
 struct PendingSubmitFence {
     /// Per-queue syncobj seqno value at or above which this fence is
     /// considered complete. Matches the seqno claimed by
-    /// `QueueData::claim_seqno` for the wrapped job. A sync-only entry
-    /// shares the seqno of the command-stream job before it. The firmware's
-    /// `SYNC_ADD64` retires after the wrapper's `WAIT(all scoreboards)`
-    /// so the syncobj only reaches this value once every dispatched
-    /// async sub-job has landed in memory.
+    /// `QueueData::claim_seqno` for the wrapped job. A sync-only or unpushed
+    /// entry shares the seqno of the command-stream job before it. The
+    /// firmware's `SYNC_ADD64` retires after the wrapper's
+    /// `WAIT(all scoreboards)` so the syncobj only reaches this value once
+    /// every dispatched async sub-job has landed in memory.
     done_seqno: u64,
-    /// Ring buffer offsets of the job's wrapped stream. Empty for a
-    /// sync-only job.
-    ringbuf_range: Range<u64>,
-    /// Profiling slot the wrapped stream sampled into, read back at
-    /// completion to accumulate the group's GPU usage.
-    profiling_slot: u32,
-    /// Profiling flags the wrapped stream emitted samples for. `0` when
-    /// profiling was disabled for this job or `fail_submit_fence` failed it.
-    profiling_mask: u32,
-    /// The job's fence sequence number in `QueueData::job_queue`, taken
-    /// once the fence is signaled.
-    fence: Option<u64>,
-    /// Error staged by `QueueData::fail_submit_fence` or
-    /// `QueueData::fail_job_at_extract` for the in-order drain.
-    error: Option<Error>,
-    /// Set for a job `QueueData::signal_unpushed_fence` queued behind an
-    /// older live one. It signals with its own error.
-    unpushed: bool,
+    /// The job's fence sequence number in `QueueData::job_queue`. Every entry
+    /// in `PendingFences::vec[head..]` is live and unsignaled.
+    fence_seqno: u64,
+    kind: PendingKind,
     /// When the job was pushed, or reached the queue head if that was later,
     /// for the job timeout.
     started: Instant<Monotonic>,
@@ -1280,30 +1173,34 @@ impl PendingSubmitFence {
     /// Returns true for a live job the queue ran, which the job timeout
     /// covers.
     fn is_timed(&self) -> bool {
-        self.fence.is_some() && !self.unpushed
+        !matches!(self.kind, PendingKind::Unpushed { .. })
     }
 
-    /// Takes the fence, with the result to signal it with: `result`, or the
-    /// staged error when `result` is `Ok`. An unpushed job keeps its own
-    /// error.
-    fn take_fence(&mut self, result: Result) -> Option<(u64, Result)> {
-        let fence = self.fence.take()?;
-        let result = if self.unpushed { Ok(()) } else { result };
-        Some((fence, result.and(self.error.map_or(Ok(()), Err))))
+    /// Returns the profiling slot and completion result for this entry:
+    /// `default_result`, or the staged error when `default_result` is `Ok`.
+    /// An unpushed entry keeps its own error.
+    fn completion(&self, default_result: Result) -> (Option<ProfilingSlot>, Result) {
+        match &self.kind {
+            PendingKind::Pushed {
+                profiling, error, ..
+            } => (*profiling, default_result.and(error.map_or(Ok(()), Err))),
+            PendingKind::SyncOnly { error } => {
+                (None, default_result.and(error.map_or(Ok(()), Err)))
+            }
+            PendingKind::Unpushed { error } => (None, Err(*error)),
+        }
     }
 }
 
 /// State protected by the pending-submit-fences spinlock.
 ///
-/// `vec` carries the live ordered list of in-flight per-job fences.
+/// `vec` carries the ordered list of in-flight per-job fences.
 ///
-/// `head` is the cursor into `vec` past which entries are live. The
-/// prefix `vec[..head]` is drained but not yet truncated and every
-/// such entry has `fence == None`. The suffix `vec[head..]` is the
-/// live ordered list.
-/// `Queue::maybe_truncate_pending` compacts the prefix away once
-/// `head` reaches `max(len / 2, 16)`, or once `head` is non-zero in a
-/// full vec.
+/// `head` is the cursor into `vec` past which entries are live. The prefix
+/// `vec[..head]` is drained but not yet truncated, and the suffix
+/// `vec[head..]` holds live, unsignaled entries in strict submission order.
+/// `PendingFences::maybe_truncate` compacts the prefix away once `head`
+/// reaches `max(len / 2, 16)`, or once `head` is non-zero in a full vec.
 ///
 /// `next_profiling_slot` is the sample slot the next profiled job takes
 /// when its fence is pushed. Slots are assigned round robin.
@@ -1317,6 +1214,138 @@ struct PendingFences {
     /// `done_seqno` and error of the last job a CS fault failed. A sync-only
     /// job pushed later with the same seqno takes the error.
     fault: Option<(u64, Error)>,
+}
+
+impl PendingFences {
+    fn live_slice(&self) -> &[PendingSubmitFence] {
+        self.vec.get(self.head..).unwrap_or(&[])
+    }
+
+    fn live_slice_mut(&mut self) -> &mut [PendingSubmitFence] {
+        self.vec.get_mut(self.head..).unwrap_or(&mut [])
+    }
+
+    /// Compacts the drained prefix away once `head` reaches
+    /// `max(len / 2, 16)`, or once `head` is non-zero in a full vec so a push
+    /// finds a free slot without allocating.
+    ///
+    /// Preserves `vec.capacity()`, which bounds the submitted jobs whose
+    /// fences have not drained yet. `KVec::retain` shifts surviving entries in
+    /// place and only adjusts `len`, leaving the underlying allocation intact.
+    fn maybe_truncate(&mut self) {
+        let len = self.vec.len();
+        let threshold = if len == self.vec.capacity() {
+            1
+        } else {
+            core::cmp::max(len / 2, 16)
+        };
+        if self.head < threshold {
+            return;
+        }
+        let drop_count = self.head;
+        let mut i = 0usize;
+        self.vec.retain(|_| {
+            let keep = i >= drop_count;
+            i += 1;
+            keep
+        });
+        self.head = 0;
+    }
+
+    fn fault_for(&self, done_seqno: u64) -> Option<Error> {
+        self.fault
+            .filter(|(seqno, _)| *seqno == done_seqno)
+            .map(|(_, err)| err)
+    }
+
+    /// Appends `entry` without allocating under the pending-fence spinlock.
+    ///
+    /// Every entry is a job that holds at least one of the queue's credits,
+    /// and `vec` has room for as many entries as the queue has credits, so
+    /// the push cannot fail. Returns `false` only if that invariant is
+    /// broken, which lets callers without a profiling slot ignore the return
+    /// value after the warning.
+    fn push_entry(&mut self, entry: PendingSubmitFence) -> bool {
+        self.maybe_truncate();
+        if self.vec.push_within_capacity(entry).is_err() {
+            pr_warn_once!("queue pending-fence vec is full\n");
+            return false;
+        }
+        true
+    }
+
+    /// Registers a pushed command-stream job and returns its assigned
+    /// profiling sample slot when `profiling_mask` enables sampling.
+    fn push_pushed(
+        &mut self,
+        done_seqno: u64,
+        ringbuf_range: Range<u64>,
+        fence_seqno: u64,
+        baseline_suspend: Delta,
+        profiling_mask: u32,
+    ) -> Option<u32> {
+        let profiling = (profiling_mask != 0).then_some(ProfilingSlot {
+            slot: self.next_profiling_slot,
+            mask: profiling_mask,
+        });
+        let error = self.fault_for(done_seqno);
+        let entry = PendingSubmitFence {
+            done_seqno,
+            fence_seqno,
+            kind: PendingKind::Pushed {
+                ringbuf_range,
+                profiling,
+                error,
+            },
+            started: Instant::<Monotonic>::now(),
+            baseline_suspend,
+        };
+        if !self.push_entry(entry) {
+            return None;
+        }
+        if let Some(sample) = profiling {
+            let next = sample.slot + 1;
+            self.next_profiling_slot = if next < self.profiling_slot_count {
+                next
+            } else {
+                0
+            };
+            return Some(sample.slot);
+        }
+        None
+    }
+
+    /// Registers a sync-only job completing at `done_seqno`.
+    fn push_sync_only(&mut self, done_seqno: u64, fence_seqno: u64, baseline_suspend: Delta) {
+        // A sync-only job pushed after a CS fault failed the job it completes
+        // with takes the same error.
+        let error = self.fault_for(done_seqno);
+        let entry = PendingSubmitFence {
+            done_seqno,
+            fence_seqno,
+            kind: PendingKind::SyncOnly { error },
+            started: Instant::<Monotonic>::now(),
+            baseline_suspend,
+        };
+        let _ = self.push_entry(entry);
+    }
+
+    /// Queues an unpushed failed job behind the newest live entry, returning
+    /// `true` if queued or `false` if the caller may signal it immediately.
+    fn push_unpushed_if_live(&mut self, fence_seqno: u64, err: Error) -> bool {
+        let Some(last) = self.live_slice().last() else {
+            return false;
+        };
+        let entry = PendingSubmitFence {
+            done_seqno: last.done_seqno,
+            fence_seqno,
+            kind: PendingKind::Unpushed { error: err },
+            started: Instant::<Monotonic>::now(),
+            baseline_suspend: Delta::ZERO,
+        };
+        let _ = self.push_entry(entry);
+        true
+    }
 }
 
 /// A minimal hardware queue object owned by a scheduling group.
