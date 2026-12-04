@@ -81,6 +81,7 @@ use crate::{
     },
     vm::{
         self,
+        VmFlag,
         VmMapFlags, //
     },
 };
@@ -221,64 +222,190 @@ impl<T: UapiArrayElem> Iterator for UserObjArray<T> {
     }
 }
 
-/// Validate a single `drm_panthor_vm_bind_op` at the ioctl entry, before the
-/// VM changes or any job is queued. Rejects `EINVAL` if `va`, `size`,
-/// or `bo_offset` is not GPU-page-aligned, if `[va, va + size)` falls outside
-/// the VM's user VA range, and for `MAP` ops if `bo_handle` is invalid, if
-/// `bo_offset + size` is out of bounds for the target BO, or if the BO is
-/// exclusive to a VM other than `vm`. A `MAP_SPARSE` op must carry no BO
-/// handle and no BO offset, and must be non-executable. Validating one pins
-/// the sparse backing object until the file is closed.
-///
-/// For `MAP` ops, returns the `Bo` to bind: the object the handle names, or
-/// the VM's sparse backing object. The caller binds against the same BO that
-/// was validated, avoiding a TOCTOU window.
-fn validate_bind_op(
-    op: &VmBindOp,
-    file: &TyrDrmFile,
-    vm: &vm::Vm,
-) -> Result<Option<ARef<gem::Bo>>> {
-    if (op.0.va | op.0.size | op.0.bo_offset) & GPU_PAGE_MASK != 0 {
-        return Err(EINVAL);
-    }
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum BindMode {
+    Sync,
+    Async,
+}
 
-    if !vm.in_user_va_range(op.0.va, op.0.size) {
-        return Err(EINVAL);
-    }
+enum ParsedBindKind {
+    Map {
+        bo: ARef<gem::Bo>,
+        bo_offset: u64,
+        va: u64,
+        size: u64,
+        flags: VmMapFlags,
+    },
+    Unmap {
+        va: u64,
+        size: u64,
+    },
+    /// Zero-size `MAP` or `UNMAP`, or async `SYNC_ONLY`.
+    ///
+    /// `bo` retains the validated BO of a zero-size async `MAP` so
+    /// `vm_bind_async` locks its reservation and attaches the bind fence.
+    Empty {
+        bo: Option<ARef<gem::Bo>>,
+    },
+}
 
-    let type_mask = uapi::drm_panthor_vm_bind_op_flags_DRM_PANTHOR_VM_BIND_OP_TYPE_MASK;
-    if op.0.flags as i32 & type_mask
-        == uapi::drm_panthor_vm_bind_op_flags_DRM_PANTHOR_VM_BIND_OP_TYPE_MAP
-    {
-        let sparse_flag =
-            uapi::drm_panthor_vm_bind_op_flags_DRM_PANTHOR_VM_BIND_OP_MAP_SPARSE as u32;
-        let noexec_flag =
-            uapi::drm_panthor_vm_bind_op_flags_DRM_PANTHOR_VM_BIND_OP_MAP_NOEXEC as u32;
+/// Single `drm_panthor_vm_bind_op` validated and normalized at ioctl entry.
+struct ParsedBindOp {
+    kind: ParsedBindKind,
+    syncs: KVVec<deps::SyncOp>,
+}
 
-        if op.0.flags & sparse_flag != 0 {
-            if op.0.bo_handle != 0 || op.0.bo_offset != 0 || op.0.flags & noexec_flag == 0 {
+impl ParsedBindOp {
+    /// Parses and validates `raw` against `file` and `vm` before mutating the
+    /// VM or queuing any bind job.
+    ///
+    /// Returns `EINVAL` if `va`, `size`, or `bo_offset` is not GPU-page-aligned,
+    /// if `[va, va + size)` falls outside the VM's user VA range, or if flags
+    /// or fields do not match the operation type and `mode`. For `MAP` ops,
+    /// resolves the target BO (or pins and returns the sparse backing BO) once
+    /// to avoid a handle-lookup TOCTOU window. For async ops, copies the sync
+    /// array after operation validation succeeds.
+    fn parse(raw: VmBindOp, mode: BindMode, file: &TyrDrmFile, vm: &vm::Vm) -> Result<Self> {
+        let op = raw.0;
+
+        if mode == BindMode::Sync {
+            if op.syncs.count != 0 {
                 return Err(EINVAL);
             }
-
-            file.inner().vm_pool().pin_sparse_bo()?;
-            return Ok(Some(vm.sparse_bo().ok_or(EINVAL)?.into()));
+            // Synchronous zero-size operations are no-ops and skip validation of
+            // `flags`, `va`, `bo_offset`, and `bo_handle`.
+            if op.size == 0 {
+                return Ok(Self {
+                    kind: ParsedBindKind::Empty { bo: None },
+                    syncs: KVVec::new(),
+                });
+            }
         }
 
-        let bo = gem::lookup_handle(file, op.0.bo_handle).map_err(|_| EINVAL)?;
-        let bo_size = bo.size() as u64;
-        // Check size first to avoid underflow in the subtraction.
-        if op.0.size > bo_size || op.0.bo_offset > bo_size - op.0.size {
+        if (op.va | op.size | op.bo_offset) & GPU_PAGE_MASK != 0 {
             return Err(EINVAL);
         }
-        if let Some(root) = bo.exclusive_vm_root_gem() {
-            if !core::ptr::eq(root, vm.root_gem()) {
-                return Err(EINVAL);
-            }
+
+        if !vm.in_user_va_range(op.va, op.size) {
+            return Err(EINVAL);
         }
-        return Ok(Some(bo));
+
+        let type_mask = uapi::drm_panthor_vm_bind_op_flags_DRM_PANTHOR_VM_BIND_OP_TYPE_MASK;
+
+        let kind = match op.flags as i32 & type_mask {
+            uapi::drm_panthor_vm_bind_op_flags_DRM_PANTHOR_VM_BIND_OP_TYPE_MAP => {
+                let flags = VmMapFlags::try_from(op.flags & !(type_mask as u32))?;
+
+                let bo = if flags.contains(VmFlag::Sparse) {
+                    if op.bo_handle != 0 || op.bo_offset != 0 || !flags.contains(VmFlag::Noexec) {
+                        return Err(EINVAL);
+                    }
+
+                    file.inner().vm_pool().pin_sparse_bo()?;
+                    vm.sparse_bo().ok_or(EINVAL)?.into()
+                } else {
+                    let bo = gem::lookup_handle(file, op.bo_handle).map_err(|_| EINVAL)?;
+                    let bo_size = bo.size() as u64;
+                    // Check size first to avoid underflow in the subtraction.
+                    if op.size > bo_size || op.bo_offset > bo_size - op.size {
+                        return Err(EINVAL);
+                    }
+                    if let Some(root) = bo.exclusive_vm_root_gem() {
+                        if !core::ptr::eq(root, vm.root_gem()) {
+                            return Err(EINVAL);
+                        }
+                    }
+                    bo
+                };
+
+                if op.size != 0 {
+                    ParsedBindKind::Map {
+                        bo,
+                        bo_offset: op.bo_offset,
+                        va: op.va,
+                        size: op.size,
+                        flags,
+                    }
+                } else {
+                    ParsedBindKind::Empty { bo: Some(bo) }
+                }
+            }
+            uapi::drm_panthor_vm_bind_op_flags_DRM_PANTHOR_VM_BIND_OP_TYPE_UNMAP => {
+                if op.bo_handle != 0 || op.bo_offset != 0 {
+                    return Err(EINVAL);
+                }
+                if op.flags & !(type_mask as u32) != 0 {
+                    return Err(EINVAL);
+                }
+
+                if op.size != 0 {
+                    ParsedBindKind::Unmap {
+                        va: op.va,
+                        size: op.size,
+                    }
+                } else {
+                    ParsedBindKind::Empty { bo: None }
+                }
+            }
+            uapi::drm_panthor_vm_bind_op_flags_DRM_PANTHOR_VM_BIND_OP_TYPE_SYNC_ONLY => {
+                if mode != BindMode::Async
+                    || op.bo_handle != 0
+                    || op.bo_offset != 0
+                    || op.va != 0
+                    || op.size != 0
+                {
+                    return Err(EINVAL);
+                }
+                if op.flags & !(type_mask as u32) != 0 || op.syncs.count == 0 {
+                    return Err(EINVAL);
+                }
+
+                ParsedBindKind::Empty { bo: None }
+            }
+            _ => return Err(EINVAL),
+        };
+
+        let mut syncs = KVVec::new();
+        if mode == BindMode::Async {
+            deps::append_syncops(&mut syncs, op.syncs)?;
+        }
+
+        Ok(Self { kind, syncs })
     }
 
-    Ok(None)
+    fn bo(&self) -> Option<ARef<gem::Bo>> {
+        match &self.kind {
+            ParsedBindKind::Map { bo, .. } => Some(bo.clone()),
+            ParsedBindKind::Empty { bo } => bo.clone(),
+            ParsedBindKind::Unmap { .. } => None,
+        }
+    }
+
+    fn has_vm_update(&self) -> bool {
+        !matches!(self.kind, ParsedBindKind::Empty { .. })
+    }
+
+    fn into_job(
+        self,
+        dev: &Device<Bound>,
+        vm: &vm::Vm,
+    ) -> Result<(vm::VmBindJob, KVVec<deps::SyncOp>)> {
+        let mut job = vm::VmBindJob::new();
+
+        match self.kind {
+            ParsedBindKind::Map {
+                bo,
+                bo_offset,
+                va,
+                size,
+                flags,
+            } => job.push_map(dev, vm, bo, bo_offset, size, va, flags)?,
+            ParsedBindKind::Unmap { va, size } => job.push_unmap(vm, va, size)?,
+            ParsedBindKind::Empty { .. } => {}
+        }
+
+        Ok((job, self.syncs))
+    }
 }
 
 /// Accumulated GPU usage for a file, exposed through fdinfo.
@@ -694,73 +821,41 @@ impl TyrDrmFileData {
 
         for (i, item) in ops.enumerate() {
             let res: Result = (|| {
-                let op = item?;
-                let type_mask = uapi::drm_panthor_vm_bind_op_flags_DRM_PANTHOR_VM_BIND_OP_TYPE_MASK;
-                let map_flags =
-                    (uapi::drm_panthor_vm_bind_op_flags_DRM_PANTHOR_VM_BIND_OP_MAP_READONLY
-                        | uapi::drm_panthor_vm_bind_op_flags_DRM_PANTHOR_VM_BIND_OP_MAP_NOEXEC
-                        | uapi::drm_panthor_vm_bind_op_flags_DRM_PANTHOR_VM_BIND_OP_MAP_UNCACHED
-                        | uapi::drm_panthor_vm_bind_op_flags_DRM_PANTHOR_VM_BIND_OP_MAP_SPARSE)
-                        as u32;
+                let raw = item?;
+                let parsed = ParsedBindOp::parse(raw, BindMode::Sync, file, &vm)?;
 
-                if op.0.syncs.count != 0 {
-                    Err(EINVAL)?;
-                }
-
-                // A zero-size op carries no work, so treat it as a no-op.
-                if op.0.size == 0 {
-                    return Ok(());
-                }
-
-                let validated_bo = validate_bind_op(&op, file, &vm)?;
-
-                match op.0.flags as i32 & type_mask {
-                    uapi::drm_panthor_vm_bind_op_flags_DRM_PANTHOR_VM_BIND_OP_TYPE_MAP => {
-                        let bo = validated_bo.ok_or(EINVAL)?;
-
-                        if op.0.flags & !((type_mask as u32) | map_flags) != 0 {
-                            Err(EINVAL)?;
-                        }
-
-                        let flags = VmMapFlags::try_from(op.0.flags & map_flags)?;
-
+                match parsed.kind {
+                    ParsedBindKind::Map {
+                        bo,
+                        bo_offset,
+                        va,
+                        size,
+                        flags,
+                    } => {
                         if vm.is_unusable() {
                             return Err(EINVAL);
                         }
-
                         if awake.is_none() {
                             awake = Some(ddev.resume_for_vm_update(reg_data, &vm.as_data)?);
                         }
-
                         vm.map_bo_range(
                             reg_data.pdev.as_ref(),
                             &bo,
-                            op.0.bo_offset,
-                            op.0.size,
-                            op.0.va,
+                            bo_offset,
+                            size,
+                            va,
                             flags,
                             GFP_KERNEL_ACCOUNT,
-                        )?;
+                        )
                     }
-                    uapi::drm_panthor_vm_bind_op_flags_DRM_PANTHOR_VM_BIND_OP_TYPE_UNMAP => {
-                        if op.0.bo_handle != 0 || op.0.bo_offset != 0 {
-                            Err(EINVAL)?;
-                        }
-
-                        if op.0.flags & !(type_mask as u32) != 0 {
-                            Err(EINVAL)?;
-                        }
-
+                    ParsedBindKind::Unmap { va, size } => {
                         if awake.is_none() {
                             awake = Some(ddev.resume_for_vm_update(reg_data, &vm.as_data)?);
                         }
-
-                        vm.unmap_range(op.0.va, op.0.size, GFP_KERNEL_ACCOUNT)?;
+                        vm.unmap_range(va, size, GFP_KERNEL_ACCOUNT)
                     }
-                    _ => Err(EINVAL)?,
+                    ParsedBindKind::Empty { .. } => Ok(()),
                 }
-
-                Ok(())
             })();
 
             if let Err(e) = res {
@@ -799,10 +894,10 @@ impl TyrDrmFileData {
         let mut validated = KVVec::new();
         let mut has_vm_update = false;
         for item in ops {
-            let op = item?;
-            let op = op.validate_async(file, &vm)?;
-            has_vm_update |= op.has_vm_update();
-            validated.push(op, GFP_KERNEL | __GFP_NOWARN)?;
+            let raw = item?;
+            let parsed = ParsedBindOp::parse(raw, BindMode::Async, file, &vm)?;
+            has_vm_update |= parsed.has_vm_update();
+            validated.push(parsed, GFP_KERNEL | __GFP_NOWARN)?;
         }
 
         // Declared before `ctx` so it flushes after the uncommitted jobs drop.
@@ -814,9 +909,9 @@ impl TyrDrmFileData {
 
         let mut op_bos = KVVec::with_capacity(validated.len(), GFP_KERNEL | __GFP_NOWARN)?;
 
-        for op in validated {
-            let validated_bo = op.bo();
-            let (job, syncs) = op.into_job(reg_data.pdev.as_ref(), &vm)?;
+        for parsed in validated {
+            let validated_bo = parsed.bo();
+            let (job, syncs) = parsed.into_job(reg_data.pdev.as_ref(), &vm)?;
 
             ctx.add_job(job, Arc::new(syncs, GFP_KERNEL)?)?;
             op_bos.push(validated_bo, GFP_KERNEL)?;
@@ -1163,140 +1258,3 @@ unsafe impl FromBytes for TimestampInfo {}
 // SAFETY: `drm_panthor_timestamp_info` is a C-repr POD, so it is sound to
 // view as a byte slice.
 unsafe impl AsBytes for TimestampInfo {}
-
-enum AsyncBindKind {
-    Map {
-        bo: ARef<gem::Bo>,
-        bo_offset: u64,
-        va: u64,
-        size: u64,
-        flags: VmMapFlags,
-    },
-    Unmap {
-        va: u64,
-        size: u64,
-    },
-    /// Zero-size `MAP` or `UNMAP`, or `SYNC_ONLY`.
-    ///
-    /// `bo` retains the validated BO of a zero-size `MAP` so `vm_bind_async`
-    /// locks its reservation and attaches the bind fence.
-    Empty {
-        bo: Option<ARef<gem::Bo>>,
-    },
-}
-
-struct AsyncBindOp {
-    kind: AsyncBindKind,
-    syncs: KVVec<deps::SyncOp>,
-}
-
-impl AsyncBindOp {
-    fn bo(&self) -> Option<ARef<gem::Bo>> {
-        match &self.kind {
-            AsyncBindKind::Map { bo, .. } => Some(bo.clone()),
-            AsyncBindKind::Empty { bo } => bo.clone(),
-            AsyncBindKind::Unmap { .. } => None,
-        }
-    }
-
-    fn has_vm_update(&self) -> bool {
-        !matches!(self.kind, AsyncBindKind::Empty { .. })
-    }
-
-    fn into_job(
-        self,
-        dev: &Device<Bound>,
-        vm: &vm::Vm,
-    ) -> Result<(vm::VmBindJob, KVVec<deps::SyncOp>)> {
-        let mut job = vm::VmBindJob::new();
-
-        match self.kind {
-            AsyncBindKind::Map {
-                bo,
-                bo_offset,
-                va,
-                size,
-                flags,
-            } => job.push_map(dev, vm, bo, bo_offset, size, va, flags)?,
-            AsyncBindKind::Unmap { va, size } => job.push_unmap(vm, va, size)?,
-            AsyncBindKind::Empty { .. } => {}
-        }
-
-        Ok((job, self.syncs))
-    }
-}
-
-impl VmBindOp {
-    fn validate_async(&self, file: &TyrDrmFile, vm: &vm::Vm) -> Result<AsyncBindOp> {
-        let validated_bo = validate_bind_op(self, file, vm)?;
-        let type_mask = uapi::drm_panthor_vm_bind_op_flags_DRM_PANTHOR_VM_BIND_OP_TYPE_MASK;
-        let map_flags = (uapi::drm_panthor_vm_bind_op_flags_DRM_PANTHOR_VM_BIND_OP_MAP_READONLY
-            | uapi::drm_panthor_vm_bind_op_flags_DRM_PANTHOR_VM_BIND_OP_MAP_NOEXEC
-            | uapi::drm_panthor_vm_bind_op_flags_DRM_PANTHOR_VM_BIND_OP_MAP_UNCACHED
-            | uapi::drm_panthor_vm_bind_op_flags_DRM_PANTHOR_VM_BIND_OP_MAP_SPARSE)
-            as u32;
-
-        let kind = match self.0.flags as i32 & type_mask {
-            uapi::drm_panthor_vm_bind_op_flags_DRM_PANTHOR_VM_BIND_OP_TYPE_MAP => {
-                let bo = validated_bo.ok_or(EINVAL)?;
-
-                if self.0.flags & !((type_mask as u32) | map_flags) != 0 {
-                    return Err(EINVAL);
-                }
-
-                let flags = VmMapFlags::try_from(self.0.flags & map_flags)?;
-
-                if self.0.size != 0 {
-                    AsyncBindKind::Map {
-                        bo,
-                        bo_offset: self.0.bo_offset,
-                        va: self.0.va,
-                        size: self.0.size,
-                        flags,
-                    }
-                } else {
-                    AsyncBindKind::Empty { bo: Some(bo) }
-                }
-            }
-            uapi::drm_panthor_vm_bind_op_flags_DRM_PANTHOR_VM_BIND_OP_TYPE_UNMAP => {
-                if self.0.bo_handle != 0 || self.0.bo_offset != 0 {
-                    return Err(EINVAL);
-                }
-
-                if self.0.flags & !(type_mask as u32) != 0 {
-                    return Err(EINVAL);
-                }
-
-                if self.0.size != 0 {
-                    AsyncBindKind::Unmap {
-                        va: self.0.va,
-                        size: self.0.size,
-                    }
-                } else {
-                    AsyncBindKind::Empty { bo: None }
-                }
-            }
-            uapi::drm_panthor_vm_bind_op_flags_DRM_PANTHOR_VM_BIND_OP_TYPE_SYNC_ONLY => {
-                if self.0.bo_handle != 0
-                    || self.0.bo_offset != 0
-                    || self.0.va != 0
-                    || self.0.size != 0
-                {
-                    return Err(EINVAL);
-                }
-
-                if self.0.flags & !(type_mask as u32) != 0 || self.0.syncs.count == 0 {
-                    return Err(EINVAL);
-                }
-
-                AsyncBindKind::Empty { bo: None }
-            }
-            _ => return Err(EINVAL),
-        };
-
-        let mut syncs = KVVec::new();
-        deps::append_syncops(&mut syncs, self.0.syncs)?;
-
-        Ok(AsyncBindOp { kind, syncs })
-    }
-}
