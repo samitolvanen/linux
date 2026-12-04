@@ -1363,7 +1363,7 @@ impl<'a> Tick<'a> {
                             // behind it.
                             group.with_locked_inner(|inner| {
                                 inner.state = State::Unknown;
-                                inner.fatal = true;
+                                inner.mark_fatal();
                             });
                         }
                         self.requeue_pending_bind(pending);
