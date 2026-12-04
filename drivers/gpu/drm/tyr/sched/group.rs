@@ -1,6 +1,9 @@
 // SPDX-License-Identifier: GPL-2.0 or MIT
 
-use core::mem::offset_of;
+use core::{
+    mem::offset_of,
+    num::NonZero, //
+};
 
 use kernel::{
     capability::{
@@ -128,7 +131,7 @@ pub(crate) mod work_id {
 }
 
 /// Upper bound on queues per group, set by the width of the per-queue
-/// bitmasks (`blocked_queues`, `idle_queues`, `fatal_queues`).
+/// bitmasks (`blocked_queues`, `idle_queues`, and `GroupDeath::FatalFault`).
 pub(crate) const MAX_CS_PER_GROUP: usize = 32;
 
 /// Index of a queue in a group, and of the CS it runs on.
@@ -157,6 +160,26 @@ pub(crate) enum GroupListState {
     None,
     Idle,
     Runnable,
+}
+
+/// Terminal fault or eviction reason recorded on a `Group`.
+///
+/// The `INNOCENT` and `FATAL_FAULT` UAPI flags are mutually exclusive, and
+/// `FATAL_FAULT` always carries at least one queue bit.
+#[derive(PartialEq, Eq, Clone, Copy, Debug)]
+enum GroupDeath {
+    /// Permanently unrunnable without a timeout or per-queue fault, such as
+    /// after user destroy, firmware error, or device teardown.
+    Fatal,
+    /// Timed out or evicted on a failed halt or suspend, with no per-queue
+    /// fatal fault recorded.
+    TimedOut { innocent: bool },
+    /// At least one queue suffered a fatal fault, optionally accompanied by a
+    /// timeout.
+    FatalFault {
+        queues: NonZero<u32>,
+        timedout: bool,
+    },
 }
 
 /// A snapshot of the scheduler-visible state of a `Group`.
@@ -204,15 +227,8 @@ pub(crate) struct GroupInner {
     pub(crate) csg_id: Option<usize>,
     blocked_queues: u32,
     idle_queues: u32,
-    fatal_queues: u32,
-    /// Set once the group is permanently unrunnable.
-    pub(crate) fatal: bool,
-    /// Set when a queue job or the CSG progress timer times out, or when a
-    /// reset or power-down fails to halt the group or to save its state.
-    pub(crate) timedout: bool,
-    /// Set with `timedout` when a reset or power-down fails to halt a group
-    /// that could still run, or to save its state.
-    pub(crate) innocent: bool,
+    /// Terminal reason once the group is permanently unrunnable.
+    death: Option<GroupDeath>,
     // Cached from Group::queues.len(). GroupInner has no borrow of Group.
     queue_count: usize,
     /// Set once `Group::schedule_term` has enqueued `term_work`. Latches
@@ -222,27 +238,50 @@ pub(crate) struct GroupInner {
 }
 
 impl GroupInner {
-    /// Returns false if the group is terminated, in an unknown state, timed
-    /// out, or has a fatal error recorded.
+    /// Returns false if the group is terminated, in an unknown state, or has
+    /// a terminal condition recorded.
     pub(crate) fn can_run(&self) -> bool {
-        self.state != State::Terminated
-            && self.state != State::Unknown
-            && !self.fatal
-            && !self.timedout
+        self.death.is_none() && !matches!(self.state, State::Terminated | State::Unknown)
+    }
+
+    /// Returns true once a terminal condition has been recorded.
+    pub(crate) fn is_dead(&self) -> bool {
+        self.death.is_some()
+    }
+
+    /// Returns true if a timeout has been recorded on the group.
+    fn is_timedout(&self) -> bool {
+        matches!(
+            self.death,
+            Some(GroupDeath::TimedOut { .. } | GroupDeath::FatalFault { timedout: true, .. })
+        )
+    }
+
+    /// Marks the group permanently unrunnable without overwriting a more
+    /// specific terminal reason.
+    pub(crate) fn mark_fatal(&mut self) {
+        self.death.get_or_insert(GroupDeath::Fatal);
     }
 
     /// Records that a timeout forced the group off the GPU.
     pub(crate) fn mark_timedout(&mut self) {
-        self.timedout = true;
-        self.fatal = true;
+        self.death = Some(match self.death {
+            None | Some(GroupDeath::Fatal) => GroupDeath::TimedOut { innocent: false },
+            Some(GroupDeath::TimedOut { innocent }) => GroupDeath::TimedOut { innocent },
+            Some(GroupDeath::FatalFault { queues, .. }) => GroupDeath::FatalFault {
+                queues,
+                timedout: true,
+            },
+        });
     }
 
     /// Records a timeout eviction, marking the group innocent if it could still run.
     pub(crate) fn mark_evicted_by_timeout(&mut self) {
         if self.can_run() {
-            self.innocent = true;
+            self.death = Some(GroupDeath::TimedOut { innocent: true });
+        } else {
+            self.mark_timedout();
         }
-        self.mark_timedout();
     }
 
     /// Records a timeout eviction and marks the group terminated.
@@ -260,11 +299,14 @@ impl GroupInner {
     }
 
     pub(crate) fn has_fatal_queues(&self) -> bool {
-        self.fatal_queues != 0
+        matches!(self.death, Some(GroupDeath::FatalFault { .. }))
     }
 
-    pub(crate) fn fatal_queues(&self) -> u32 {
-        self.fatal_queues
+    fn fatal_queues(&self) -> u32 {
+        match self.death {
+            Some(GroupDeath::FatalFault { queues, .. }) => queues.get(),
+            _ => 0,
+        }
     }
 
     /// Sets a queue as blocked or unblocked.
@@ -295,10 +337,24 @@ impl GroupInner {
     }
 
     pub(crate) fn set_queue_fatal(&mut self, queue_idx: QueueIdx) {
-        if (self.fatal_queues & queue_idx.bit()) == 0 {
-            self.fatal_queues |= queue_idx.bit();
-            self.fatal = true;
-        }
+        let Some(bit) = NonZero::new(queue_idx.bit()) else {
+            self.mark_fatal();
+            return;
+        };
+        self.death = Some(match self.death {
+            None | Some(GroupDeath::Fatal) => GroupDeath::FatalFault {
+                queues: bit,
+                timedout: false,
+            },
+            Some(GroupDeath::TimedOut { .. }) => GroupDeath::FatalFault {
+                queues: bit,
+                timedout: true,
+            },
+            Some(GroupDeath::FatalFault { queues, timedout }) => GroupDeath::FatalFault {
+                queues: queues | bit,
+                timedout,
+            },
+        });
     }
 
     /// Returns true when every queue is either blocked or idle.
@@ -579,10 +635,7 @@ impl Group {
                     csg_id: None,
                     blocked_queues: 0,
                     idle_queues: QueueIdx::mask_below(queue_count),
-                    fatal_queues: 0,
-                    fatal: false,
-                    timedout: false,
-                    innocent: false,
+                    death: None,
                     queue_count,
                     term_scheduled: false,
                 }),
@@ -812,7 +865,7 @@ impl Group {
     /// group has timed out or every queue with a job is suspended. Suspended
     /// queues count, since a later arm cannot move a pending timer earlier.
     pub(super) fn arm_timeout(self: &Arc<Self>) {
-        if self.with_locked_inner(|inner| inner.timedout) {
+        if self.with_locked_inner(|inner| inner.is_timedout()) {
             return;
         }
 
@@ -844,7 +897,7 @@ impl Group {
     /// complete first, as a backstop for a missed sync-update IRQ.
     /// Re-arms `timeout_work` for the next deadline.
     fn check_timeouts(self: &Arc<Self>) {
-        if self.with_locked_inner(|inner| inner.timedout) {
+        if self.with_locked_inner(|inner| inner.is_timedout()) {
             return;
         }
 
@@ -879,7 +932,7 @@ impl Group {
     /// the group can no longer run.
     pub(super) fn queue_error(&self, queue_idx: QueueIdx) -> Error {
         let (fatal_queues, timedout) =
-            self.with_locked_inner(|inner| (inner.fatal_queues(), inner.timedout));
+            self.with_locked_inner(|inner| (inner.fatal_queues(), inner.is_timedout()));
 
         if fatal_queues & queue_idx.bit() != 0 {
             EINVAL
@@ -1437,25 +1490,29 @@ impl Pool {
             .group(groupgetstate.group_handle as usize)
             .ok_or(EINVAL)?;
 
-        let (timedout, innocent, fatal_queues) =
-            group.with_locked_inner(|inner| (inner.timedout, inner.innocent, inner.fatal_queues()));
+        let death = group.with_locked_inner(|inner| inner.death);
 
         *groupgetstate = Default::default();
 
-        if timedout {
-            groupgetstate.state |=
-                uapi::drm_panthor_group_state_flags_DRM_PANTHOR_GROUP_STATE_TIMEDOUT;
-        }
-
-        if fatal_queues != 0 {
-            groupgetstate.state |=
-                uapi::drm_panthor_group_state_flags_DRM_PANTHOR_GROUP_STATE_FATAL_FAULT;
-            groupgetstate.fatal_queues = fatal_queues;
-        }
-
-        if innocent && fatal_queues == 0 {
-            groupgetstate.state |=
-                uapi::drm_panthor_group_state_flags_DRM_PANTHOR_GROUP_STATE_INNOCENT;
+        match death {
+            None | Some(GroupDeath::Fatal) => {}
+            Some(GroupDeath::TimedOut { innocent }) => {
+                groupgetstate.state |=
+                    uapi::drm_panthor_group_state_flags_DRM_PANTHOR_GROUP_STATE_TIMEDOUT;
+                if innocent {
+                    groupgetstate.state |=
+                        uapi::drm_panthor_group_state_flags_DRM_PANTHOR_GROUP_STATE_INNOCENT;
+                }
+            }
+            Some(GroupDeath::FatalFault { queues, timedout }) => {
+                if timedout {
+                    groupgetstate.state |=
+                        uapi::drm_panthor_group_state_flags_DRM_PANTHOR_GROUP_STATE_TIMEDOUT;
+                }
+                groupgetstate.state |=
+                    uapi::drm_panthor_group_state_flags_DRM_PANTHOR_GROUP_STATE_FATAL_FAULT;
+                groupgetstate.fatal_queues = queues.get();
+            }
         }
 
         Ok(())
@@ -1465,7 +1522,7 @@ impl Pool {
         let group = self.0.remove(index)?;
 
         group.with_locked_inner(|inner| {
-            inner.fatal = true;
+            inner.mark_fatal();
         });
 
         group.detach_and_terminate();
