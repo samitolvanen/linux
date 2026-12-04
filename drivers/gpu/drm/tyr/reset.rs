@@ -93,6 +93,32 @@ unsafe impl AtomicType for ResetState {
     type Repr = i32;
 }
 
+/// Single-use RAII guard for a claimed `ResetState::InProgress` cycle.
+///
+/// Call `Self::complete` to return to `Idle`. Dropping without completing
+/// warns and restores `Pending` via CAS without overwriting `ShuttingDown`.
+#[must_use]
+pub(crate) struct ClaimedReset<'a> {
+    controller: &'a Controller,
+}
+
+impl ClaimedReset<'_> {
+    /// Marks the claimed reset cycle done, moving `InProgress` to `Idle`.
+    pub(crate) fn complete(self) {
+        self.controller.finish_reset();
+        core::mem::forget(self);
+    }
+}
+
+impl Drop for ClaimedReset<'_> {
+    fn drop(&mut self) {
+        kernel::warn_on!(true);
+        let _ = self
+            .controller
+            .try_change_state(ResetState::InProgress, ResetState::Pending);
+    }
+}
+
 /// Internal reset orchestrator that owns the state and work item.
 #[pin_data]
 struct Controller {
@@ -203,14 +229,19 @@ impl Controller {
     }
 
     #[inline]
-    fn claim_pending(&self) -> bool {
+    fn claim_pending(&self) -> Option<ClaimedReset<'_>> {
         self.try_change_state(ResetState::Pending, ResetState::InProgress)
+            .then(|| ClaimedReset { controller: self })
     }
 
     /// Claims a pending request for a worker that holds no PM reference.
-    fn claim_resumed(&self) -> bool {
+    fn claim_resumed(&self) -> Option<ClaimedReset<'_>> {
         let resumed = self.resumed.lock();
-        *resumed && self.claim_pending()
+        if *resumed {
+            self.claim_pending()
+        } else {
+            None
+        }
     }
 
     #[inline]
@@ -221,8 +252,8 @@ impl Controller {
     /// Closes a pending request the worker cannot run.
     #[inline]
     fn consume_request(&self) {
-        if self.claim_pending() {
-            self.finish_reset();
+        if let Some(claimed) = self.claim_pending() {
+            claimed.complete();
         }
     }
 
@@ -274,14 +305,13 @@ impl Controller {
         // leaves the request pending across the suspend cycle. A device marked
         // resumed is still powered, so the worker claims without a token.
         let active = tdev.pm_get_if_active();
-        let claimed = if active.is_some() {
+        let Some(claimed) = (if active.is_some() {
             self.claim_pending()
         } else {
             self.claim_resumed()
-        };
-        if !claimed {
+        }) else {
             return;
-        }
+        };
 
         dev_info!(self.pdev.as_ref(), "Starting GPU reset.\n");
 
@@ -307,7 +337,7 @@ impl Controller {
             reset_result
         });
 
-        self.finish_reset();
+        claimed.complete();
 
         if reset_result.is_ok() {
             // With the machine back to idle, rebind the evicted groups and
@@ -464,17 +494,12 @@ impl ResetHandle {
 
     /// Claims a reset request recorded while the device was suspended.
     ///
-    /// Returns `true` if a pending request was claimed. The caller then
+    /// Returns a guard if a pending request was claimed. The caller then
     /// performs the reset work itself (the resume path completes it
     /// with a full firmware reload) and closes the cycle with
-    /// `Self::complete_claimed`.
-    pub(crate) fn claim_pending(&self) -> bool {
+    /// `ClaimedReset::complete`.
+    pub(crate) fn claim_pending(&self) -> Option<ClaimedReset<'_>> {
         self.inner.controller.claim_pending()
-    }
-
-    /// Completes a reset cycle claimed with `Self::claim_pending`.
-    pub(crate) fn complete_claimed(&self) {
-        self.inner.controller.finish_reset()
     }
 
     /// Marks the end of a runtime resume.
