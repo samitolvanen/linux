@@ -73,6 +73,7 @@ use crate::{
         DEVICE_PROFILING_CYCLES,
         DEVICE_PROFILING_TIMESTAMP, //
     },
+    file::UapiArrayElem,
     fw::{
         global::CsActivateInputs,
         CsDbMask,
@@ -135,9 +136,15 @@ pub(super) const MIN_RINGBUF_SIZE: usize = SZ_4K;
 #[repr(transparent)]
 pub(crate) struct QueueCreate(uapi::drm_panthor_queue_create);
 
-// SAFETY: This wrapper is layout-identical to the UAPI queue-create record
-// read from userspace.
+// SAFETY: `QueueCreate` is `#[repr(transparent)]` over
+// `uapi::drm_panthor_queue_create`, which contains only integer and byte-array
+// fields with no interior mutability, so every bit pattern is valid.
 unsafe impl FromBytes for QueueCreate {}
+
+impl UapiArrayElem for QueueCreate {
+    const MIN_SIZE: usize =
+        core::mem::offset_of!(uapi::drm_panthor_queue_create, ringbuf_size) + size_of::<u32>();
+}
 
 impl QueueCreate {
     pub(crate) fn validate(&self) -> Result {

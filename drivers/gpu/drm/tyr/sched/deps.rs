@@ -28,24 +28,30 @@ use kernel::{
         Arc, //
     },
     transmute::FromBytes,
-    uaccess::UserSlice,
     uapi, //
 };
 
 use crate::{
     driver::TyrDrmDriver,
     file::{
-        read_padding_zero,
-        TyrDrmFile, //
+        TyrDrmFile,
+        UapiArrayElem,
+        UserObjArray, //
     }, //
 };
 
 #[repr(transparent)]
 struct RawSyncOp(uapi::drm_panthor_sync_op);
 
-// SAFETY: This wrapper is layout-identical to the UAPI sync-op record read
-// from userspace.
+// SAFETY: `RawSyncOp` is `#[repr(transparent)]` over
+// `uapi::drm_panthor_sync_op`, which contains only integer fields with no
+// interior mutability, so every bit pattern is valid.
 unsafe impl FromBytes for RawSyncOp {}
+
+impl UapiArrayElem for RawSyncOp {
+    const MIN_SIZE: usize =
+        offset_of!(uapi::drm_panthor_sync_op, timeline_value) + size_of::<u64>();
+}
 
 #[repr(i32)]
 pub(crate) enum SyncOpType {
@@ -219,33 +225,10 @@ impl TryFrom<&uapi::drm_panthor_sync_op> for SyncOp {
 
 pub(crate) fn append_syncops(
     syncops: &mut KVVec<SyncOp>,
-    array: u64,
-    count: u32,
-    stride: u32,
+    arr: uapi::drm_panthor_obj_array,
 ) -> Result {
-    if count == 0 {
-        return Ok(());
-    }
-
-    static_assert!(
-        size_of::<uapi::drm_panthor_sync_op>()
-            == offset_of!(uapi::drm_panthor_sync_op, timeline_value) + size_of::<u64>()
-    );
-    let min_size = offset_of!(uapi::drm_panthor_sync_op, timeline_value) + size_of::<u64>();
-    let stride = stride as usize;
-    if stride < min_size {
-        return Err(EINVAL);
-    }
-
-    let mut reader = UserSlice::new(
-        UserPtr::from_addr(array as usize),
-        stride.checked_mul(count as usize).ok_or(EINVAL)?,
-    )
-    .reader();
-
-    for _ in 0..count {
-        let sync: RawSyncOp = reader.read()?;
-        read_padding_zero(&mut reader, stride - min_size)?;
+    for item in UserObjArray::<RawSyncOp>::new(arr)? {
+        let sync = item?;
         syncops.push(SyncOp::try_from(&sync.0)?, GFP_KERNEL | __GFP_NOWARN)?;
     }
 
