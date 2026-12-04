@@ -19,7 +19,6 @@ use kernel::{
         Registered, //
     },
     io::Io,
-    pm::PMProfile,
     preempt,
     prelude::*,
     str::CString,
@@ -370,10 +369,7 @@ impl TyrDrmFileData {
 
         let minimize_interruption = flags & DURATION != 0 || timestamp_types >= 2;
 
-        let _awake = match ddev.pm_context() {
-            Some(ctx) => Some(ctx.get(PMProfile::new().auto())?),
-            None => None,
-        };
+        let _active = ddev.pm_get_sync()?;
 
         let io = reg_data.iomem.access(reg_data.pdev.as_ref())?;
 
