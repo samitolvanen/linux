@@ -19,7 +19,6 @@ use kernel::{
     num::casts::FromSafeCast,
     prelude::*,
     transmute::FromBytes,
-    uaccess::UserSlice,
     uapi, //
 };
 
@@ -28,7 +27,10 @@ use crate::{
         DEVICE_PROFILING_CYCLES,
         DEVICE_PROFILING_TIMESTAMP, //
     },
-    file::read_padding_zero,
+    file::{
+        UapiArrayElem,
+        UserObjArray, //
+    },
     gem,
     gpu::{
         CsifInfo,
@@ -168,9 +170,16 @@ impl JobProfilingData {
 #[repr(transparent)]
 struct RawQueueSubmit(uapi::drm_panthor_queue_submit);
 
-// SAFETY: This wrapper is layout-identical to the UAPI queue-submit record
-// read from userspace.
+// SAFETY: `RawQueueSubmit` is `#[repr(transparent)]` over
+// `uapi::drm_panthor_queue_submit`, which contains only integer and
+// `drm_panthor_obj_array` fields with no interior mutability, so every bit
+// pattern is valid.
 unsafe impl FromBytes for RawQueueSubmit {}
+
+impl UapiArrayElem for RawQueueSubmit {
+    const MIN_SIZE: usize = offset_of!(uapi::drm_panthor_queue_submit, syncs)
+        + size_of::<uapi::drm_panthor_obj_array>();
+}
 
 /// One userspace command stream as described by a single
 /// `drm_panthor_queue_submit` record.
@@ -204,12 +213,7 @@ impl QueueSubmit {
     pub(crate) fn from_uapi(uapi_submit: &uapi::drm_panthor_queue_submit) -> Result<Self> {
         let mut syncs = KVVec::new();
 
-        deps::append_syncops(
-            &mut syncs,
-            uapi_submit.syncs.array,
-            uapi_submit.syncs.count,
-            uapi_submit.syncs.stride,
-        )?;
+        deps::append_syncops(&mut syncs, uapi_submit.syncs)?;
 
         Ok(Self {
             queue_index: uapi_submit.queue_index as usize,
@@ -263,32 +267,11 @@ impl RawQueueSubmit {
 
 pub(crate) fn append_queue_submits(
     queue_submits: &mut KVVec<QueueSubmit>,
-    array: u64,
-    count: u32,
-    stride: u32,
+    arr: uapi::drm_panthor_obj_array,
     queue_count: usize,
 ) -> Result {
-    static_assert!(
-        size_of::<uapi::drm_panthor_queue_submit>()
-            == offset_of!(uapi::drm_panthor_queue_submit, syncs)
-                + size_of::<uapi::drm_panthor_obj_array>()
-    );
-    let min_size = offset_of!(uapi::drm_panthor_queue_submit, syncs)
-        + size_of::<uapi::drm_panthor_obj_array>();
-    let stride = stride as usize;
-    if stride < min_size {
-        return Err(EINVAL);
-    }
-
-    let mut reader = UserSlice::new(
-        UserPtr::from_addr(array as usize),
-        stride.checked_mul(count as usize).ok_or(EINVAL)?,
-    )
-    .reader();
-
-    for _ in 0..count {
-        let queue: RawQueueSubmit = reader.read()?;
-        read_padding_zero(&mut reader, stride - min_size)?;
+    for item in UserObjArray::<RawQueueSubmit>::new(arr)? {
+        let queue = item?;
         queue.validate(queue_count)?;
         queue_submits.push(queue.capture()?, GFP_KERNEL | __GFP_NOWARN)?;
     }
