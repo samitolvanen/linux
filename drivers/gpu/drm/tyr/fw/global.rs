@@ -21,8 +21,7 @@ use kernel::{
     io::{
         mem::DevresIoMem,
         register::Array,
-        Io,
-        Region, //
+        Io, //
     },
     math::div64_u64_round_up,
     new_mutex,
@@ -54,6 +53,9 @@ use crate::{
     fw::{
         interfaces::{
             FwInterface,
+            GlbControlBlock,
+            GlbInputBlock,
+            GlbOutputBlock,
             GlbState,
             TimestampSource,
             CSG_ACK,
@@ -62,15 +64,12 @@ use crate::{
             GLB_ACK,
             GLB_ACK_IRQ_MASK,
             GLB_ALLOC_EN,
-            GLB_CONTROL_BLOCK_SIZE,
             GLB_DB_ACK,
             GLB_DB_REQ,
             GLB_GROUP_NUM,
             GLB_GROUP_STRIDE,
             GLB_IDLE_TIMER,
-            GLB_INPUT_BLOCK_SIZE,
             GLB_INPUT_VA,
-            GLB_OUTPUT_BLOCK_SIZE,
             GLB_OUTPUT_VA,
             GLB_PROGRESS_TIMER,
             GLB_PWROFF_TIMER,
@@ -78,7 +77,6 @@ use crate::{
             GLB_VERSION, //
         },
         irq::JobIrqState,
-        region::FwRegion,
         CsgSlotMask,
         Section, //
     },
@@ -141,16 +139,13 @@ fn has_64bit_ep_req(version: GLB_VERSION) -> bool {
 /// Request/acknowledge communication between Tyr and CSF.
 struct GlobalInterfaceRequests<'a> {
     /// Global input block where driver writes requests.
-    input: &'a FwInterface<FwRegion<GLB_INPUT_BLOCK_SIZE>>,
+    input: &'a FwInterface<GlbInputBlock>,
     /// Global output block where firmware writes acknowledgements.
-    output: &'a FwInterface<Region<GLB_OUTPUT_BLOCK_SIZE>>,
+    output: &'a FwInterface<GlbOutputBlock>,
 }
 
 impl<'a> GlobalInterfaceRequests<'a> {
-    fn new(
-        input: &'a FwInterface<FwRegion<GLB_INPUT_BLOCK_SIZE>>,
-        output: &'a FwInterface<Region<GLB_OUTPUT_BLOCK_SIZE>>,
-    ) -> Self {
+    fn new(input: &'a FwInterface<GlbInputBlock>, output: &'a FwInterface<GlbOutputBlock>) -> Self {
         Self { input, output }
     }
 
@@ -217,11 +212,11 @@ enum GlobalInterfaceState {
 #[expect(dead_code)]
 struct EnabledGlobalInterface {
     /// Control block interface - provides version, features, and CSG discovery.
-    glb_control: FwInterface<Region<GLB_CONTROL_BLOCK_SIZE>>,
+    glb_control: FwInterface<GlbControlBlock>,
     /// Input block interface - driver writes requests here.
-    glb_input: FwInterface<FwRegion<GLB_INPUT_BLOCK_SIZE>>,
+    glb_input: FwInterface<GlbInputBlock>,
     /// Output block interface - firmware writes acknowledgements here.
-    glb_output: FwInterface<Region<GLB_OUTPUT_BLOCK_SIZE>>,
+    glb_output: FwInterface<GlbOutputBlock>,
     /// Runtime stride between CSG control blocks (read from GLB_GROUP_STRIDE).
     csg_stride: usize,
     /// Number of CSG interfaces reported by hardware.
@@ -571,12 +566,7 @@ impl InnerGlobalInterface {
         let vmap = &shared_section.vmap;
         let va_range = &shared_section.va_range;
 
-        let glb_control = FwInterface::<Region<GLB_CONTROL_BLOCK_SIZE>>::new(
-            dev,
-            vmap,
-            va_range,
-            va_range.start,
-        )?;
+        let glb_control = FwInterface::<GlbControlBlock>::new(dev, vmap, va_range, va_range.start)?;
 
         let version = glb_control.read(GLB_VERSION);
         if version.major().get() == 0 {
@@ -595,15 +585,11 @@ impl InnerGlobalInterface {
         );
 
         let input_va = glb_control.read(GLB_INPUT_VA);
-        let glb_input = FwInterface::<FwRegion<GLB_INPUT_BLOCK_SIZE>>::new(
-            dev,
-            vmap,
-            va_range,
-            input_va.value().get().into(),
-        )?;
+        let glb_input =
+            FwInterface::<GlbInputBlock>::new(dev, vmap, va_range, input_va.value().get().into())?;
 
         let output_va = glb_control.read(GLB_OUTPUT_VA);
-        let glb_output = FwInterface::<Region<GLB_OUTPUT_BLOCK_SIZE>>::new(
+        let glb_output = FwInterface::<GlbOutputBlock>::new(
             dev,
             vmap,
             va_range,
@@ -704,7 +690,7 @@ impl InnerGlobalInterface {
     /// Writes shader core allocation and timer values. These settings are applied
     /// by firmware only after the corresponding GLB_REQ bits are updated.
     fn configure_glb_input(
-        glb_input: &FwInterface<FwRegion<GLB_INPUT_BLOCK_SIZE>>,
+        glb_input: &FwInterface<GlbInputBlock>,
         gpu_info: &GpuInfo,
         core_clk_rate: u64,
     ) -> Result {
@@ -764,8 +750,8 @@ impl InnerGlobalInterface {
     /// This sets desired persistent states, toggles configuration-update requests,
     /// and returns the GLB_REQ bits that must be acknowledged by firmware.
     fn configure_glb_requests(
-        glb_input: &FwInterface<FwRegion<GLB_INPUT_BLOCK_SIZE>>,
-        glb_output: &FwInterface<Region<GLB_OUTPUT_BLOCK_SIZE>>,
+        glb_input: &FwInterface<GlbInputBlock>,
+        glb_output: &FwInterface<GlbOutputBlock>,
         has_glb_state: bool,
     ) -> Result<GLB_REQ> {
         // Firmware updates GLB_ACK (output block) in response to GLB_REQ.
