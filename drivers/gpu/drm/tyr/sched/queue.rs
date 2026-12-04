@@ -22,8 +22,7 @@ use kernel::{
     io::{
         mem::DevresIoMem,
         register::Array,
-        Io,
-        IoBase, //
+        Io, //
     },
     new_mutex,
     new_spinlock,
@@ -288,24 +287,18 @@ impl QueueData {
 
         let ringbuf = self.ringbuf.vmap();
         let size = ringbuf.size();
+        if instrs.len() % size_of::<u64>() != 0 || !size.is_power_of_two() {
+            return Err(RingBufferError::Other);
+        }
 
-        let cs_insert = (ringbuf_start & (size as u64 - 1)) as usize;
-
-        let first_chunk = core::cmp::min(size.saturating_sub(cs_insert), instrs.len());
-        let dst = ringbuf.as_view().as_ptr().cast::<u8>();
-        // SAFETY: `dst` is the writable CPU mapping of the ring buffer, valid
-        // for `size` bytes, and `instrs` is a separate allocation. The mask
-        // puts `cs_insert` below `size`, and `first_chunk` is at most
-        // `size - cs_insert`, putting the first copy inside the mapping.
-        // `ringbuf_space_for` rejects an append larger than the ring, so the
-        // wrapped remainder `instrs.len() - first_chunk` is at most `size`.
-        unsafe {
-            core::ptr::copy_nonoverlapping(instrs.as_ptr(), dst.add(cs_insert), first_chunk);
-            core::ptr::copy_nonoverlapping(
-                instrs.as_ptr().add(first_chunk),
-                dst,
-                instrs.len() - first_chunk,
-            );
+        let ring_mask = size - 1;
+        let mut pos = (ringbuf_start as usize) & ring_mask;
+        for chunk in instrs.chunks_exact(size_of::<u64>()) {
+            // `instrs` already holds little-endian bytes and `try_write64` on
+            // `SysMemBackend` performs a native-endian volatile store.
+            let word = u64::from_ne_bytes(chunk.try_into().map_err(|_| RingBufferError::Other)?);
+            ringbuf.try_write64(word, pos)?;
+            pos = pos.wrapping_add(size_of::<u64>()) & ring_mask;
         }
 
         Ok(ringbuf_start..completion_point)
