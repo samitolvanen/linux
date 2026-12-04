@@ -147,6 +147,8 @@ impl CsIrqEvents<'_> {
         }
 
         if fatal_event || fault_event {
+            // Order the `EXTRACT` and fault/fatal reads before acknowledging them.
+            dma_mb(Full);
             let new_req = input_req
                 .with_fatal(output_ack.fatal())
                 .with_fault(output_ack.fault());
