@@ -76,6 +76,30 @@ pub(crate) struct ContextCreateArgs {
     pub(crate) target_in_flight: u32,
 }
 
+impl ContextCreateArgs {
+    fn validate(&self) -> Result {
+        if self.initial_chunk_count == 0 {
+            return Err(EINVAL);
+        }
+
+        if self.initial_chunk_count > self.max_chunks {
+            return Err(EINVAL);
+        }
+
+        let size = self.chunk_size as usize;
+        let aligned = size.checked_next_multiple_of(PAGE_SIZE).ok_or(EINVAL)?;
+        if size != aligned {
+            return Err(EINVAL);
+        }
+
+        if self.chunk_size < SZ_128K || self.chunk_size > SZ_8M {
+            return Err(EINVAL);
+        }
+
+        Ok(())
+    }
+}
+
 pub(crate) struct CreatedContext {
     pub(crate) context_id: usize,
     pub(crate) context_gpu_va: u64,
@@ -102,6 +126,7 @@ pub(crate) fn create_context(
         max_chunks: heapcreate.max_chunks,
         target_in_flight: heapcreate.target_in_flight,
     };
+    args.validate()?;
 
     let vm = vm_pool.get_vm(heapcreate.vm_id as usize).ok_or(EINVAL)?;
     let _awake = tdev.resume_for_vm_update(&vm.as_data)?;
@@ -246,23 +271,7 @@ impl Pool {
         tdev: &TyrDrmDevice,
         args: ContextCreateArgs,
     ) -> Result<CreatedContext> {
-        if args.initial_chunk_count == 0 {
-            return Err(EINVAL);
-        }
-
-        if args.initial_chunk_count > args.max_chunks {
-            return Err(EINVAL);
-        }
-
-        let size = args.chunk_size as usize;
-        let aligned = size.checked_next_multiple_of(PAGE_SIZE).ok_or(EINVAL)?;
-        if size != aligned {
-            return Err(EINVAL);
-        }
-
-        if args.chunk_size < SZ_128K || args.chunk_size > SZ_8M {
-            return Err(EINVAL);
-        }
+        args.validate()?;
 
         let mut heap_ctx = KBox::new(
             Context {
