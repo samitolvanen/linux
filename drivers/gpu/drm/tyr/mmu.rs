@@ -51,7 +51,8 @@ use crate::{
     },
     mmu::address_space::{
         AddressSpaceManager,
-        VmAsData, //
+        VmAsData,
+        VmOpGuard, //
     },
     regs::{
         gpu_control::{
@@ -215,9 +216,12 @@ impl Mmu {
         if self.as_manager.lock().bump_resident_vm_users(&vm_as_data)? {
             return Ok(());
         }
-        let _op = vm_as_data.lock_ops();
+        let op = vm_as_data.lock_ops();
         if refuse() {
             return Err(EINVAL);
+        }
+        if op.page_table().try_access().is_none() {
+            return Err(ENODEV);
         }
         let _hw = self.begin_hw_access();
         self.as_manager.lock().activate_vm(vm_as_data)
@@ -236,16 +240,14 @@ impl Mmu {
     /// The per-VM op lock is taken first so a residency change cannot overlap
     /// an in-flight page-table update on the same VM.
     pub(crate) fn deactivate_vm(&self, vm_as_data: &VmAsData) -> Result {
-        let _op = vm_as_data.lock_ops();
+        let op = vm_as_data.lock_ops();
         let _hw = self.begin_hw_access();
-        self.as_manager.lock().deactivate_vm(vm_as_data)
+        self.as_manager.lock().deactivate_vm(op.vm_as_data())
     }
 
     /// Disables an unusable VM's address space, keeping its AS slot bound.
-    ///
-    /// The caller holds the VM's op lock and a `begin_hw_access()` guard.
-    pub(crate) fn disable_vm(&self, vm_as_data: &VmAsData) -> Result {
-        self.as_manager.lock().disable_vm(vm_as_data)
+    pub(crate) fn disable_vm(&self, op: &VmOpGuard<'_>, _hw: &HwReadGuard<'_>) -> Result {
+        self.as_manager.lock().disable_vm(op.vm_as_data())
     }
 
     /// Releases every resident VM's hardware AS slot for runtime suspend.
@@ -289,8 +291,15 @@ impl Mmu {
     /// updated will be blocked until `Mmu::end_vm_update()` is called.
     /// This guarantees the atomicity of a VM update.
     /// If the region is empty or the VM is not resident, this is a NOP.
-    pub(crate) fn start_vm_update(&self, vm_as_data: &VmAsData, region: &Range<u64>) -> Result {
-        self.as_manager.lock().start_vm_update(vm_as_data, region)
+    pub(crate) fn start_vm_update(
+        &self,
+        op: &VmOpGuard<'_>,
+        _hw: &HwReadGuard<'_>,
+        region: &Range<u64>,
+    ) -> Result {
+        self.as_manager
+            .lock()
+            .start_vm_update(op.vm_as_data(), region)
     }
 
     /// Widens the active lock to cover a larger region.
@@ -298,8 +307,15 @@ impl Mmu {
     /// `region` must contain the currently locked range so the GPU stays
     /// stalled over it while the update completes. If the region is empty or
     /// the VM is not resident, this is a NOP.
-    pub(crate) fn extend_vm_update(&self, vm_as_data: &VmAsData, region: &Range<u64>) -> Result {
-        self.as_manager.lock().extend_vm_update(vm_as_data, region)
+    pub(crate) fn extend_vm_update(
+        &self,
+        op: &VmOpGuard<'_>,
+        _hw: &HwReadGuard<'_>,
+        region: &Range<u64>,
+    ) -> Result {
+        self.as_manager
+            .lock()
+            .extend_vm_update(op.vm_as_data(), region)
     }
 
     /// Flags the end of a VM update.
@@ -311,12 +327,13 @@ impl Mmu {
     /// The AS manager takes over the mappings in `removed` if a flush is owed.
     pub(crate) fn end_vm_update(
         &self,
-        vm_as_data: &VmAsData,
+        op: &VmOpGuard<'_>,
+        _hw: &HwReadGuard<'_>,
         region: &Range<u64>,
         removed: &mut RemovedVas,
     ) -> Result {
         let mut as_manager = self.as_manager.lock();
-        let result = as_manager.end_vm_update(vm_as_data, region);
+        let result = as_manager.end_vm_update(op.vm_as_data(), region);
         if matches!(result, Err(e) if update_blocked(e)) {
             self.flush_owed.store(true, Release);
         }
