@@ -1000,14 +1000,7 @@ impl VmBindOp {
             as u32;
         let mut syncs = KVVec::new();
 
-        if is_async {
-            deps::append_syncops(
-                &mut syncs,
-                self.0.syncs.array,
-                self.0.syncs.count,
-                self.0.syncs.stride,
-            )?;
-        } else if self.0.syncs.count != 0 || self.0.syncs.array != 0 {
+        if !is_async && (self.0.syncs.count != 0 || self.0.syncs.array != 0) {
             return Err(EINVAL);
         }
 
@@ -1050,11 +1043,20 @@ impl VmBindOp {
                     return Err(EINVAL);
                 }
 
-                if self.0.flags & !(type_mask as u32) != 0 || syncs.is_empty() {
+                if self.0.flags & !(type_mask as u32) != 0 || self.0.syncs.count == 0 {
                     return Err(EINVAL);
                 }
             }
             _ => return Err(EINVAL),
+        }
+
+        if is_async {
+            deps::append_syncops(
+                &mut syncs,
+                self.0.syncs.array,
+                self.0.syncs.count,
+                self.0.syncs.stride,
+            )?;
         }
 
         Ok((job, syncs))
