@@ -576,7 +576,7 @@ impl TyrDrmFileData {
         )
         .reader();
 
-        let _awake = ddev.resume_for_vm_update(&vm.as_data)?;
+        let mut awake = None;
 
         for i in 0..count {
             let res: Result = (|| {
@@ -610,6 +610,14 @@ impl TyrDrmFileData {
 
                         let flags = VmMapFlags::try_from(op.0.flags & map_flags)?;
 
+                        if vm.is_unusable() {
+                            return Err(EINVAL);
+                        }
+
+                        if awake.is_none() {
+                            awake = Some(ddev.resume_for_vm_update(&vm.as_data)?);
+                        }
+
                         vm.map_bo_range(
                             &bo,
                             op.0.bo_offset,
@@ -626,6 +634,10 @@ impl TyrDrmFileData {
 
                         if op.0.flags & !(type_mask as u32) != 0 {
                             Err(EINVAL)?;
+                        }
+
+                        if awake.is_none() {
+                            awake = Some(ddev.resume_for_vm_update(&vm.as_data)?);
                         }
 
                         vm.unmap_range(op.0.va, op.0.size, GFP_KERNEL_ACCOUNT)?;
@@ -679,28 +691,43 @@ impl TyrDrmFileData {
         )
         .reader();
 
-        let _awake = ddev.resume_for_vm_update(&vm.as_data)?;
+        // Validate every op before allocating job arrays or waking the GPU.
+        // Grow lazily so an invalid op or inflated `count` fails without a
+        // `count`-sized upfront allocation.
+        let mut validated = KVVec::new();
+        let mut has_vm_update = false;
+        for _ in 0..count {
+            let op: VmBindOp = reader.read()?;
+            read_padding_zero(&mut reader, stride - min_size)?;
+            let op = op.validate_async(file, &vm)?;
+            has_vm_update |= op.has_vm_update();
+            validated.push(op, GFP_KERNEL | __GFP_NOWARN)?;
+        }
 
         // Declared before `ctx` so it flushes after the uncommitted jobs drop.
         let _flush = ScopeGuard::new(|| vm.flush_deferred_cleanup());
 
         // `count` is unbounded, so the arrays come from kvmalloc.
         let mut ctx = deps::Context::new(file, vm::BindOps::new(vm.clone()));
-        ctx.reserve_jobs(count)?;
+        ctx.reserve_jobs(validated.len())?;
 
-        let mut op_bos = KVVec::with_capacity(count, GFP_KERNEL | __GFP_NOWARN)?;
+        let mut op_bos = KVVec::with_capacity(validated.len(), GFP_KERNEL | __GFP_NOWARN)?;
 
-        for _ in 0..count {
-            let op: VmBindOp = reader.read()?;
-            read_padding_zero(&mut reader, stride - min_size)?;
-            let validated_bo = validate_bind_op(&op, file, &vm)?;
-            let (job, syncs) = op.capture(&vm, true, validated_bo.clone())?;
+        for op in validated {
+            let validated_bo = op.bo();
+            let (job, syncs) = op.into_job(&vm)?;
 
             ctx.add_job(job, Arc::new(syncs, GFP_KERNEL)?)?;
             op_bos.push(validated_bo, GFP_KERNEL)?;
         }
 
         ctx.collect_signal_ops()?;
+
+        let _awake = if has_vm_update {
+            ddev.resume_for_vm_update(&vm.as_data)?
+        } else {
+            None
+        };
 
         let _bind_lock = vm.lock_binds();
 
@@ -1023,27 +1050,74 @@ unsafe impl FromBytes for TimestampInfo {}
 // view as a byte slice.
 unsafe impl AsBytes for TimestampInfo {}
 
+enum AsyncBindKind {
+    Map {
+        bo: ARef<gem::Bo>,
+        bo_offset: u64,
+        va: u64,
+        size: u64,
+        flags: VmMapFlags,
+    },
+    Unmap {
+        va: u64,
+        size: u64,
+    },
+    /// Zero-size `MAP` or `UNMAP`, or `SYNC_ONLY`.
+    ///
+    /// `bo` retains the validated BO of a zero-size `MAP` so `vm_bind_async`
+    /// locks its reservation and attaches the bind fence.
+    Empty {
+        bo: Option<ARef<gem::Bo>>,
+    },
+}
+
+struct AsyncBindOp {
+    kind: AsyncBindKind,
+    syncs: KVVec<deps::SyncOp>,
+}
+
+impl AsyncBindOp {
+    fn bo(&self) -> Option<ARef<gem::Bo>> {
+        match &self.kind {
+            AsyncBindKind::Map { bo, .. } => Some(bo.clone()),
+            AsyncBindKind::Empty { bo } => bo.clone(),
+            AsyncBindKind::Unmap { .. } => None,
+        }
+    }
+
+    fn has_vm_update(&self) -> bool {
+        !matches!(self.kind, AsyncBindKind::Empty { .. })
+    }
+
+    fn into_job(self, vm: &vm::Vm) -> Result<(vm::VmBindJob, KVVec<deps::SyncOp>)> {
+        let mut job = vm::VmBindJob::new();
+
+        match self.kind {
+            AsyncBindKind::Map {
+                bo,
+                bo_offset,
+                va,
+                size,
+                flags,
+            } => job.push_map(vm, bo, bo_offset, size, va, flags)?,
+            AsyncBindKind::Unmap { va, size } => job.push_unmap(va, size)?,
+            AsyncBindKind::Empty { .. } => {}
+        }
+
+        Ok((job, self.syncs))
+    }
+}
+
 impl VmBindOp {
-    fn capture(
-        &self,
-        vm: &vm::Vm,
-        is_async: bool,
-        validated_bo: Option<ARef<gem::Bo>>,
-    ) -> Result<(vm::VmBindJob, KVVec<deps::SyncOp>)> {
+    fn validate_async(&self, file: &TyrDrmFile, vm: &vm::Vm) -> Result<AsyncBindOp> {
+        let validated_bo = validate_bind_op(self, file, vm)?;
         let type_mask = uapi::drm_panthor_vm_bind_op_flags_DRM_PANTHOR_VM_BIND_OP_TYPE_MASK;
         let map_flags = (uapi::drm_panthor_vm_bind_op_flags_DRM_PANTHOR_VM_BIND_OP_MAP_READONLY
             | uapi::drm_panthor_vm_bind_op_flags_DRM_PANTHOR_VM_BIND_OP_MAP_NOEXEC
             | uapi::drm_panthor_vm_bind_op_flags_DRM_PANTHOR_VM_BIND_OP_MAP_UNCACHED)
             as u32;
-        let mut syncs = KVVec::new();
 
-        if !is_async && (self.0.syncs.count != 0 || self.0.syncs.array != 0) {
-            return Err(EINVAL);
-        }
-
-        let mut job = vm::VmBindJob::new();
-
-        match self.0.flags as i32 & type_mask {
+        let kind = match self.0.flags as i32 & type_mask {
             uapi::drm_panthor_vm_bind_op_flags_DRM_PANTHOR_VM_BIND_OP_TYPE_MAP => {
                 let bo = validated_bo.ok_or(EINVAL)?;
 
@@ -1054,7 +1128,15 @@ impl VmBindOp {
                 let flags = VmMapFlags::try_from(self.0.flags & map_flags)?;
 
                 if self.0.size != 0 {
-                    job.push_map(vm, bo, self.0.bo_offset, self.0.size, self.0.va, flags)?;
+                    AsyncBindKind::Map {
+                        bo,
+                        bo_offset: self.0.bo_offset,
+                        va: self.0.va,
+                        size: self.0.size,
+                        flags,
+                    }
+                } else {
+                    AsyncBindKind::Empty { bo: Some(bo) }
                 }
             }
             uapi::drm_panthor_vm_bind_op_flags_DRM_PANTHOR_VM_BIND_OP_TYPE_UNMAP => {
@@ -1067,12 +1149,16 @@ impl VmBindOp {
                 }
 
                 if self.0.size != 0 {
-                    job.push_unmap(self.0.va, self.0.size)?;
+                    AsyncBindKind::Unmap {
+                        va: self.0.va,
+                        size: self.0.size,
+                    }
+                } else {
+                    AsyncBindKind::Empty { bo: None }
                 }
             }
             uapi::drm_panthor_vm_bind_op_flags_DRM_PANTHOR_VM_BIND_OP_TYPE_SYNC_ONLY => {
-                if !is_async
-                    || self.0.bo_handle != 0
+                if self.0.bo_handle != 0
                     || self.0.bo_offset != 0
                     || self.0.va != 0
                     || self.0.size != 0
@@ -1083,19 +1169,20 @@ impl VmBindOp {
                 if self.0.flags & !(type_mask as u32) != 0 || self.0.syncs.count == 0 {
                     return Err(EINVAL);
                 }
+
+                AsyncBindKind::Empty { bo: None }
             }
             _ => return Err(EINVAL),
-        }
+        };
 
-        if is_async {
-            deps::append_syncops(
-                &mut syncs,
-                self.0.syncs.array,
-                self.0.syncs.count,
-                self.0.syncs.stride,
-            )?;
-        }
+        let mut syncs = KVVec::new();
+        deps::append_syncops(
+            &mut syncs,
+            self.0.syncs.array,
+            self.0.syncs.count,
+            self.0.syncs.stride,
+        )?;
 
-        Ok((job, syncs))
+        Ok(AsyncBindOp { kind, syncs })
     }
 }
