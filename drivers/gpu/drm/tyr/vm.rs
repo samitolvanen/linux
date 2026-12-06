@@ -627,6 +627,10 @@ pub(crate) struct PtUpdateContext<'ctx> {
     /// Mappings this update removed, which keep their BOs until the flush on drop ends.
     removed: RemovedVas,
 
+    /// Set once an unmap or remap step has changed the VA tree and page
+    /// table. A later failure then leaves the op partly applied.
+    mutated: bool,
+
     /// Held for the whole update, so the reset worker drains it before
     /// wiping the hardware that the flush on drop polls.
     _hw: HwReadGuard<'ctx>,
@@ -662,6 +666,7 @@ impl<'ctx> PtUpdateContext<'ctx> {
             op_type,
             resources,
             removed: RemovedVas::default(),
+            mutated: false,
             _hw,
             _op_lock,
         })
@@ -700,6 +705,7 @@ impl<'ctx> PtUpdateContext<'ctx> {
     }
 
     fn remove_va<'op>(&mut self, op: OpUnmap<'op, GpuVmData>) -> OpUnmapped<'op, GpuVmData> {
+        self.mutated = true;
         let vm_bo = ARef::from(op.va().vm_bo());
         let (op_unmapped, va_removed) = op.remove();
         self.removed.push(va_removed, vm_bo);
@@ -1573,7 +1579,7 @@ impl VmExec {
         };
         let mut pt_upd = PtUpdateContext::new(self, req.region.clone(), op_type, resources)?;
 
-        match &req.op_type {
+        let result = match &req.op_type {
             VmOpType::Map(args) => gpuvm_unique.sm_map(OpMapRequest {
                 addr: pt_upd.region.start,
                 range: pt_upd.region.end - pt_upd.region.start,
@@ -1586,7 +1592,14 @@ impl VmExec {
                 pt_upd.region.end - pt_upd.region.start,
                 &mut pt_upd,
             ),
+        };
+
+        if result.is_err() && pt_upd.mutated && !self.fw {
+            self.mark_unusable();
+            self.disable_as();
         }
+
+        result
         // PtUpdateContext drops here flushing the page table
     }
 
@@ -1988,6 +2001,7 @@ impl DriverGpuVm for GpuVmData {
             .inspect_err(|_| self.mark_failed(context, &(region_start..region_end)))?;
         }
 
+        context.mutated = true;
         let (op_remapped, remap_ret) = op.remap(
             [prev_va, next_va],
             GpuVaData::new(prot),
