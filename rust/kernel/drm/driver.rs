@@ -215,6 +215,11 @@ impl<'a, T: Driver> Registration<'a, T> {
                 // SAFETY: No concurrent access; the device is not yet registered.
                 unsafe { *drm.registration_data.get() = ptr };
 
+                // Publish the registration data to `Normal` device handles before
+                // `drm_dev_register()` adds a minor that userspace can open. The release pairs
+                // with the acquire in `Device::<T, Normal>::registration_guard()`.
+                drm.registered.store(true, Release);
+
                 // SAFETY: `drm` is a valid, initialized but not yet registered DRM device.
                 let ret = unsafe { bindings::drm_dev_register(drm.as_raw(), 0) };
                 to_result(ret).inspect_err(|_| {
@@ -222,11 +227,6 @@ impl<'a, T: Driver> Registration<'a, T> {
                     // concurrent access to `registration_data` is possible at this point.
                     unsafe { *drm.registration_data.get() = NonNull::dangling() };
                 })?;
-
-                // Tell holders of a `Normal` device handle that the device reached registration.
-                // The release pairs with the acquire in `Device::<T, Normal>::registration_guard()`
-                // and publishes the registration data stored above.
-                drm.registered.store(true, Release);
             },
         })
     }
