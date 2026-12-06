@@ -92,7 +92,7 @@ macro_rules! drm_legacy_fields {
 ///
 /// - [`Normal`]: The general-purpose, reference-counted context. A [`Device`] in this context may
 ///   or may not be registered with userspace.
-/// - [`Ioctl`]: The device has been registered with userspace at some point; used in ioctl
+/// - [`Ioctl`]: The device's registration data has been published at some point. Used in ioctl
 ///   dispatch context.
 /// - [`Registered`]: The device is currently registered with userspace and the parent bus device
 ///   is bound.
@@ -127,16 +127,17 @@ pub struct Registered;
 impl Sealed for Registered {}
 impl DeviceContext for Registered {}
 
-/// The [`DeviceContext`] of a [`Device`] that has been registered with userspace previously.
+/// The [`DeviceContext`] of a [`Device`] whose registration data has been published.
 ///
-/// A [`Device`] in this context has been registered at some point, but may be concurrently
-/// unregistering or already unregistered. `drm_dev_enter()` can guard against this, ensuring the
-/// device remains registered for the duration of the critical section.
+/// A [`Device`] in this context might not be registered yet. Once registered, it may be
+/// concurrently unregistering or already unregistered. `drm_dev_enter()` guards against this,
+/// ensuring the registration data stays valid and the parent bus device stays bound for the
+/// duration of the critical section.
 ///
 /// # Invariants
 ///
-/// A [`Device`] in this context has been registered with userspace via `drm_dev_register()` at
-/// some point.
+/// For a [`Device`] in this context, [`Registration::new()`](drm::Registration::new) has
+/// published the registration data at some point.
 pub struct Ioctl;
 
 impl Sealed for Ioctl {}
@@ -335,7 +336,7 @@ pub struct Device<T: drm::Driver, C: DeviceContext = Normal> {
     dev: Opaque<bindings::drm_device>,
     data: T::Data,
     pub(super) registration_data: UnsafeCell<NonNull<T::RegistrationData<'static>>>,
-    /// Set with release ordering after `drm_dev_register()` succeeds, and never cleared.
+    /// Set with release ordering before `drm_dev_register()` is called, and never cleared.
     pub(super) registered: Atomic<bool>,
     _ctx: PhantomData<C>,
 }
@@ -453,18 +454,17 @@ impl<T: drm::Driver, C: DeviceContext> Device<T, C> {
 impl<T: drm::Driver> Device<T, Normal> {
     /// Guard against the device being unregistered or the parent bus device being unbound.
     ///
-    /// Returns a [`RegistrationGuard`] if the device is registered and has not been unplugged,
-    /// [`None`] otherwise. A [`Normal`] handle carries no proof that registration ever happened,
-    /// so [`None`] also covers a device that is still being probed.
+    /// Returns a [`RegistrationGuard`] if the registration data is published and the device is
+    /// not unplugged, [`None`] otherwise. A [`Normal`] handle carries no proof that registration
+    /// ever happened, so [`None`] also covers a device before its registration data is published.
     #[must_use]
     pub fn registration_guard(&self) -> Option<RegistrationGuard<'_, T>> {
         if !self.registered.load(Acquire) {
             return None;
         }
 
-        // SAFETY: The load above pairs with the release store `Registration::new()` performs
-        // after a successful `drm_dev_register()`, so the device has been registered and its
-        // registration data is published. The `Ioctl` context invariant holds.
+        // SAFETY: The load above pairs with the release store that publishes the registration
+        // data in `Registration::new()`, so the `Ioctl` context invariant holds.
         unsafe { self.assume_ctx::<Ioctl>() }.registration_guard()
     }
 }
