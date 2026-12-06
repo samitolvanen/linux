@@ -174,9 +174,9 @@ fn suspend(data: Option<&TyrPmPayload>) -> Result {
     };
     let tdev = &data.tdev;
 
-    // Probe arms autosuspend before it registers the DRM device. Fail
-    // non-latching in that window instead of recording a suspend that
-    // never touched the hardware.
+    // Without a registration guard the GPU cannot be halted, so fail
+    // non-latching instead of recording a suspend that never touched the
+    // hardware.
     let Some(guard) = tdev.registration_guard() else {
         return Err(EAGAIN);
     };
@@ -207,8 +207,8 @@ fn resume(data: Option<&TyrPmPayload>) -> Result {
         return Err(ENODEV);
     }
 
-    // Probe arms autosuspend before it registers the DRM device. The device
-    // is still powered in that window, so there is nothing to resume.
+    // Suspend fails without a registration guard, so the device is still
+    // powered and there is nothing to resume.
     let Some(guard) = tdev.registration_guard() else {
         return Ok(());
     };

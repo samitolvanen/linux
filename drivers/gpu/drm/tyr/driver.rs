@@ -1088,7 +1088,7 @@ impl platform::Driver for TyrPlatformDriver {
             // The device is already powered, so runtime PM starts resumed.
             pm.enable(RuntimePMState::Resumed)?;
 
-            drop(pm.get(PMProfile::new().auto())?);
+            let probe_awake = pm.get(PMProfile::new().auto())?;
 
             if !unreg_dev.pm.populate(pm) {
                 return Err(EBUSY);
@@ -1132,6 +1132,7 @@ impl platform::Driver for TyrPlatformDriver {
                     dev_dbg!(pdev, "Tyr initialized correctly.");
                     ping_guard.dismiss();
                     reset_guard.dismiss();
+                    drop(probe_awake);
                 },
             }))
         })
