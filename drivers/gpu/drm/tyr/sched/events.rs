@@ -706,7 +706,34 @@ impl Scheduler {
             let slot_manager = tdev.csg_slot_manager.lock();
             slot_holds(&slot_manager, oom.csg_id, group)
         };
-        if !owned {
+        let mut stale = !owned;
+        let res = if owned {
+            reg_data.fw.with_csg_mut_ring_doorbell(oom.csg_id, |csg| {
+                {
+                    let cs = csg.cs_mut(oom.cs_id.get()).ok_or(EINVAL)?;
+                    let ack = cs.read_output_ack()?.tiler_oom();
+                    let req = cs.read_input_req()?;
+                    let seen = group.tiler_oom_seen.load(Relaxed);
+                    group.tiler_oom_seen.store(seen & !oom.cs_id.bit(), Relaxed);
+                    // The error skips the doorbells.
+                    if req.tiler_oom() == ack {
+                        stale = true;
+                        return Err(ECANCELED);
+                    }
+
+                    cs.write_tiler_heap_raw(new_chunk_va, new_chunk_va);
+                    // Order the heap words before the ack in `CS_REQ`.
+                    dma_mb(Write);
+                    cs.write_input_req(req.with_tiler_oom(ack));
+                }
+
+                csg.toggle_input_db_req(CsDbMask::from_raw(oom.cs_id.bit()))
+            })
+        } else {
+            Ok(())
+        };
+
+        if stale {
             if new_chunk_va != 0 {
                 if let Some(pool) = heap_pool {
                     let _ = pool
@@ -723,21 +750,6 @@ impl Scheduler {
             return Ok(());
         }
 
-        reg_data.fw.with_csg_mut_ring_doorbell(oom.csg_id, |csg| {
-            {
-                let cs = csg.cs_mut(oom.cs_id.get()).ok_or(EINVAL)?;
-                cs.write_tiler_heap_raw(new_chunk_va, new_chunk_va);
-                // Order the heap words before the ack in `CS_REQ`.
-                dma_mb(Write);
-
-                let ack = cs.read_output_ack()?.tiler_oom();
-                let req = cs.read_input_req()?.with_tiler_oom(ack);
-                let seen = group.tiler_oom_seen.load(Relaxed);
-                group.tiler_oom_seen.store(seen & !oom.cs_id.bit(), Relaxed);
-                cs.write_input_req(req);
-            }
-
-            csg.toggle_input_db_req(CsDbMask::from_raw(oom.cs_id.bit()))
-        })
+        res
     }
 }
