@@ -235,7 +235,13 @@ impl Pool {
         #[cfg(CONFIG_DEBUG_FS)]
         tdev.vm_registry().unregister(vm.registry_slot());
 
-        vm.mark_unusable();
+        // The tick tests this flag and binds the VM to an address space under
+        // the op lock. With the flag set under that lock, a tick that found it
+        // clear has finished binding when `as_slot()` is read.
+        {
+            let _op = vm.as_data.lock_ops();
+            vm.mark_unusable();
+        }
         if vm.as_slot().is_some() {
             TyrDrmDeviceData::schedule_tick(&ARef::from(tdev));
             tdev.flush_tick();
