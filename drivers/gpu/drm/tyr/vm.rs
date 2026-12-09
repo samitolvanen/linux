@@ -242,8 +242,13 @@ impl Pool {
             let _op = vm.as_data.lock_ops();
             vm.mark_unusable();
         }
+        // No group of an unusable VM can run, so this tick takes the VM's
+        // groups off the scheduler and off their CSG slots and schedules their
+        // termination, unless it fails or returns early for a reset or a
+        // suspend.
+        TyrDrmDeviceData::schedule_tick(&ARef::from(tdev));
+        // A group is on a CSG slot only while its VM has an AS slot.
         if vm.as_slot().is_some() {
-            TyrDrmDeviceData::schedule_tick(&ARef::from(tdev));
             tdev.flush_tick();
             tdev.wait_unbind_halt();
         }
