@@ -643,14 +643,14 @@ fn domain_force_off(
 /// The tiler and shader domains are retracted and powered down first, in
 /// case the MCU did not power them down after the halt.
 pub(crate) fn l2_power_off(
-    dev: &Device<Bound>,
+    dev: &Device,
     iomem: &Devres<IoMem>,
     l2_present: u64,
     has_rtu: bool,
 ) -> Result {
     {
-        let io = iomem.access(dev)?;
-        if !pwr_status(io).allow_l2() {
+        let io = iomem.try_access().ok_or(ENODEV)?;
+        if !pwr_status(&io).allow_l2() {
             dev_warn!(dev, "Power off L2 domain not allowed\n");
             return Err(EPERM);
         }
@@ -672,6 +672,9 @@ pub(crate) fn l2_power_off(
 
 /// Powers on the L2 domain and delegates the shader and tiler domains
 /// to the MCU.
+///
+/// Powers L2 back off if delegation fails so callers do not leave L2 powered
+/// on when unwinding.
 ///
 /// Runs on the reset-worker path, so access goes through the revocable guard.
 pub(crate) fn l2_power_on(
@@ -698,5 +701,7 @@ pub(crate) fn l2_power_on(
         TRANSITION_TIMEOUT,
     )?;
 
-    delegate_domains(dev, iomem)
+    delegate_domains(dev, iomem).inspect_err(|_| {
+        let _ = l2_power_off(dev, iomem, l2_present, has_rtu);
+    })
 }
