@@ -24,6 +24,7 @@ use kernel::{
         Io,
         Region, //
     },
+    math::div64_u64_round_up,
     new_mutex,
     num::Bounded,
     prelude::*,
@@ -121,7 +122,7 @@ pub(super) fn conv_timeout(core_clk_rate: u64, timeout_us: u32) -> Result<(u32, 
     let timeout_shift = u64::SZ_1K;
     let us_per_second = 1_000_000u64;
 
-    let timeout_val = timeout_in_cycles.div_ceil(us_per_second * timeout_shift);
+    let timeout_val = div64_u64_round_up(timeout_in_cycles, us_per_second * timeout_shift);
     let timeout_val = timeout_val.min(u64::from(max_timeout)) as u32;
 
     Ok((timeout_val, timer_source))
