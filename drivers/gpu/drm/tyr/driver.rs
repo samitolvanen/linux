@@ -254,7 +254,7 @@ pub(crate) struct TyrPlatformDriverData {
     #[expect(dead_code)]
     pm: pm::Registration<TyrPmOps>,
 
-    /// DRM registration, taken by `unbind` to unplug the device first.
+    /// DRM registration, taken by `unbind` to unplug the device after the halt.
     drm_registration: Pin<KBox<Mutex<Option<Registration<TyrDrmDriver>>>>>,
 
     pub(crate) device: ARef<TyrDrmDevice>,
@@ -518,10 +518,9 @@ pub(crate) struct TyrDrmDeviceData {
     /// cannot serve instead, since resume clears it.
     pub(crate) unbinding: Atomic<bool>,
 
-    /// Set when a GPU reset or a runtime resume fails, never cleared: the
-    /// device is unusable until unbind. `Relaxed` suffices, since
-    /// `create_group` reads it under the scheduler lock that orders it
-    /// against the group sweep.
+    /// Set when a GPU reset or a runtime resume fails, or at unbind, and
+    /// never cleared. `Relaxed` suffices, since `create_group` reads it
+    /// under the scheduler lock that orders it against the group sweep.
     unusable: Atomic<bool>,
 
     pub(crate) probe_gate: Arc<ProbeGate>,
@@ -579,7 +578,8 @@ impl TyrDrmDeviceData {
         Some(ret)
     }
 
-    /// Returns whether a failed reset or resume has left the device unusable.
+    /// Returns whether a failed reset, a failed resume or unbind has left the
+    /// device unusable.
     pub(crate) fn is_unusable(&self) -> bool {
         self.unusable.load(Relaxed)
     }
@@ -1333,9 +1333,6 @@ impl platform::Driver for TyrPlatformDriverData {
     }
 
     fn unbind(pdev: &platform::Device<Core>, this: Pin<&Self>) {
-        // Unplug first, so the ioctls in flight finish before any teardown.
-        let reg = this.drm_registration.lock().take();
-        drop(reg);
         // Runtime PM outlives unbind, so refuse resumes before the rest of
         // the teardown.
         this.device.set_unbinding();
@@ -1343,11 +1340,15 @@ impl platform::Driver for TyrPlatformDriverData {
         this.device.reset.unbind();
         drop(this.devfreq_registration.lock().take());
         Self::suspend_at_unbind(pdev, this);
-        this.device.unbind_halted.complete_all();
         let _ = this.device.with_locked_scheduler(|sched| {
+            this.device.mark_unusable();
             sched.fail_all_groups(&this.device);
             Ok(())
         });
+        this.device.unbind_halted.complete_all();
+        // An ioctl in flight can wait for the halt above, so unplug only now.
+        let reg = this.drm_registration.lock().take();
+        drop(reg);
         // The workers that enqueue tiler OOM works are drained and their
         // gates reject later runs, so the queue stays empty from here.
         this.device.heap_alloc_wq.flush();

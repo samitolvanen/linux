@@ -360,9 +360,13 @@ impl TyrDrmDeviceData {
 
     /// Takes an asynchronous runtime-PM usage reference for the scheduler.
     ///
-    /// Returns `None` when runtime PM is unavailable, in which case the caller
-    /// runs without a reference.
+    /// Returns `None` when runtime PM is unavailable or unbind has started, in
+    /// which case the caller runs without a reference.
     pub(crate) fn sched_pm_get(&self) -> Option<AwakeScope> {
+        if self.unbinding() {
+            return None;
+        }
+
         self.pm_context()?.get(ASYNC_PROFILE).ok()
     }
 
@@ -409,5 +413,21 @@ impl TyrDrmDeviceData {
         self.pm_context()
             .map(|ctx| ctx.get(PMProfile::new().auto()))
             .transpose()
+    }
+
+    /// Resumes the device and returns an `ActiveDevice` token, or `ENODEV` if
+    /// unbind has powered the device down or refuses the resume. The call and
+    /// the token drop can sleep, so neither may run in atomic context or a
+    /// dma-fence signalling section.
+    pub(crate) fn pm_get_sync(&self) -> Result<ActiveDevice> {
+        let scope = self
+            .pm_context()
+            .map(|ctx| ctx.get(PMProfile::new().auto()))
+            .transpose()
+            .map_err(|e| if self.unbinding() { ENODEV } else { e })?;
+        if self.pm_powered_down() {
+            return Err(ENODEV);
+        }
+        Ok(ActiveDevice { _scope: scope })
     }
 }

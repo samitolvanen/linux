@@ -15,7 +15,6 @@ use kernel::{
     },
     io::Io,
     new_spinlock,
-    pm::PMProfile,
     preempt,
     prelude::*,
     str::CString,
@@ -421,10 +420,7 @@ impl TyrDrmFileData {
 
         let minimize_interruption = flags & DURATION != 0 || timestamp_types >= 2;
 
-        let _awake = match ddev.pm_context() {
-            Some(ctx) => Some(ctx.get(PMProfile::new().auto())?),
-            None => None,
-        };
+        let _active = ddev.pm_get_sync()?;
 
         // SAFETY: `ddev` is a bound device in the ioctl path.
         let dev = unsafe { ddev.as_ref().as_bound() };
