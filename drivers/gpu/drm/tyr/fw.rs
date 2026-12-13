@@ -634,14 +634,14 @@ impl Firmware {
         self.unclean_stop.load(Acquire)
     }
 
-    /// Halts and stops the MCU for runtime suspend, releasing the firmware AS
-    /// slot for resume to reprogram.
+    /// Halts the MCU unless it is disabled or a reload is required, then stops
+    /// it for runtime suspend, releasing the firmware AS slot for resume.
     pub(crate) fn suspend(&self, tdev: &TyrDrmDevice, dev: &Device<Bound>) {
         let disabled = self
             .iomem
             .access(dev)
             .is_ok_and(|io| io.read(MCU_STATUS).value() == McuStatus::Disabled);
-        if disabled {
+        if self.needs_reload() || disabled {
             self.unclean_stop.store(true, Release);
         } else if let Err(e) = self.halt_mcu() {
             match e {
