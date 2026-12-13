@@ -637,7 +637,13 @@ impl Firmware {
     /// Halts and stops the MCU for runtime suspend, releasing the firmware AS
     /// slot for resume to reprogram.
     pub(crate) fn suspend(&self, tdev: &TyrDrmDevice, dev: &Device<Bound>) {
-        if let Err(e) = self.halt_mcu() {
+        let disabled = self
+            .iomem
+            .access(dev)
+            .is_ok_and(|io| io.read(MCU_STATUS).value() == McuStatus::Disabled);
+        if disabled {
+            self.unclean_stop.store(true, Release);
+        } else if let Err(e) = self.halt_mcu() {
             match e {
                 McuWaitError::Timeout(status) => dev_warn!(
                     self.pdev.as_ref(),
