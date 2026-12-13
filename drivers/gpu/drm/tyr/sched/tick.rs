@@ -65,9 +65,7 @@ use crate::{
 /// Period between two consecutive scheduler ticks, in milliseconds.
 pub(crate) const TICK_PERIOD_MS: u32 = 10;
 
-/// Delay between retries of a failed runtime resume. A failed attempt waits
-/// out the one-second MCU halt poll in its unwind, so retrying at the
-/// scheduler tick period would churn the PM usage count for no extra attempt.
+/// Delay between retries of a runtime resume the suspended scheduler waits on.
 pub(crate) const RESUME_RETRY_MS: u32 = 1000;
 
 /// A policy action taken during scheduler rule evaluation.
@@ -146,7 +144,8 @@ pub(crate) fn tick_step(tdev: &ARef<TyrDrmDevice>, fw: &Firmware<'_>) -> Result 
     // device is down the tick defers, holding a usage reference for any
     // runnable work so the asynchronous resume reissues the tick.
     let Some(_active) = tdev.pm_get_if_active() else {
-        let (resume_pending, resume_failed) = tdev.with_locked_scheduler(|sched| {
+        let (resume_pending, sched_suspended) = tdev.with_locked_scheduler(|sched| {
+            let sched_suspended = tdev.sched_suspended.load(Relaxed);
             // A reference taken against a failing resume arms nothing, so
             // release it before asking.
             if sched.resume_failed {
@@ -155,19 +154,21 @@ pub(crate) fn tick_step(tdev: &ARef<TyrDrmDevice>, fw: &Firmware<'_>) -> Result 
             if sched.pm_ref.is_none() && sched.has_runnable_groups() {
                 sched.pm_ref = tdev.sched_pm_get();
             }
-            Ok((sched.pm_ref.is_some(), sched.resume_failed))
+            // Only a successful resume ends the suspend and reissues the tick,
+            // and a failed one may queue no new attempt, so keep a retry armed.
+            // Arming it under the mutex orders it before the cancel in `resume`.
+            if sched_suspended && sched.pm_ref.is_some() {
+                Scheduler::request_resume_retry(tdev);
+            }
+            Ok((sched.pm_ref.is_some(), sched_suspended))
         })?;
 
         // A denied token with a held reference means a resume is in flight
         // and this tick may be its kick, so re-arm a tick period out rather
         // than spinning against the resume's own immediate tick. The driver
         // flags cover the force-suspend window `pm_suspended` misses.
-        if !tdev.sched_suspended.load(Relaxed) {
-            if resume_failed && resume_pending {
-                Scheduler::request_resume_retry(tdev);
-            } else if resume_pending && !tdev.pm_suspended() && !tdev.pm_powered_down() {
-                Scheduler::request_tick(tdev);
-            }
+        if !sched_suspended && resume_pending && !tdev.pm_suspended() && !tdev.pm_powered_down() {
+            Scheduler::request_tick(tdev);
         }
         return Ok(());
     };
@@ -290,6 +291,8 @@ pub(crate) fn resume(tdev: &ARef<TyrDrmDevice>) {
     });
     TyrDrmDeviceData::schedule_sync_upd(tdev);
     TyrDrmDeviceData::schedule_tick(tdev);
+    // A pending resume retry would hold the periodic tick back.
+    tdev.cancel_periodic_tick();
     Scheduler::request_tick(tdev);
 }
 

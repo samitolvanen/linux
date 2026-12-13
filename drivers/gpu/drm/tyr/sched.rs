@@ -655,8 +655,8 @@ impl Scheduler {
         TyrDrmDeviceData::schedule_periodic_tick(tdev, msecs_to_jiffies(tick::TICK_PERIOD_MS));
     }
 
-    /// Schedules the retry of a failed runtime resume, `RESUME_RETRY_MS`
-    /// from now. Coalescing matches `Self::request_tick`.
+    /// Schedules a retry of the runtime resume the suspended scheduler waits
+    /// on, `RESUME_RETRY_MS` from now. Coalescing matches `Self::request_tick`.
     pub(in crate::sched) fn request_resume_retry(tdev: &ARef<TyrDrmDevice>) {
         TyrDrmDeviceData::schedule_periodic_tick(tdev, msecs_to_jiffies(tick::RESUME_RETRY_MS));
     }
