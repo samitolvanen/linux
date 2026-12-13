@@ -375,6 +375,9 @@ pub(crate) struct Scheduler {
     /// While set, the tick releases the usage reference before asking the
     /// PM core again, since the failed attempt's reference arms nothing.
     pub(in crate::sched) resume_failed: bool,
+    /// Jiffies when the suspended scheduler began waiting on a resume,
+    /// restarted when the tick asks again. Cleared by a successful resume.
+    pub(in crate::sched) resume_wait_start: Option<u64>,
 }
 
 /// Working state of the scheduler passes. Each pass resets the part it uses.
@@ -471,6 +474,7 @@ impl Scheduler {
                 last_full_tick_jiffies: jiffies64(),
                 pm_ref: None,
                 resume_failed: false,
+                resume_wait_start: None,
             },
             csif,
         ))
@@ -632,9 +636,10 @@ impl Scheduler {
         true
     }
 
-    /// Clears a latched resume failure and restarts the off-slot credit that
-    /// `Self::latch_resume_failed` stopped.
+    /// Clears a latched resume failure and the resume wait, and restarts the
+    /// off-slot credit that `Self::latch_resume_failed` stopped.
     pub(in crate::sched) fn clear_resume_failed(&mut self) {
+        self.resume_wait_start = None;
         if !core::mem::take(&mut self.resume_failed) {
             return;
         }
