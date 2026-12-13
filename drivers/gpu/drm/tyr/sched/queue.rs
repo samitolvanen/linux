@@ -1059,16 +1059,6 @@ struct SuspendState {
     credit_stopped: bool,
 }
 
-impl Default for SuspendState {
-    fn default() -> Self {
-        Self {
-            since: None,
-            accumulated: Delta::ZERO,
-            credit_stopped: false,
-        }
-    }
-}
-
 /// Per-queue snapshot of the active GPU sync-wait. Populated when the
 /// firmware reports `CsBlockedReason::SyncWait` for the queue's CS.
 ///
