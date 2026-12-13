@@ -629,10 +629,12 @@ impl<'drm> Firmware<'drm> {
         self.unclean_stop.load(Acquire)
     }
 
-    /// Halts and stops the MCU for runtime suspend, releasing the firmware AS
-    /// slot for resume to reprogram.
+    /// Halts the MCU unless it is disabled or a reload is required, then stops
+    /// it for runtime suspend, releasing the firmware AS slot for resume.
     pub(crate) fn suspend(&self, job_irq: &irq::JobIrqRegistration<'_>, io: &IoMem<'_>) {
-        if let Err(e) = self.halt_mcu(io) {
+        if self.needs_reload() || io.read(MCU_STATUS).value() == McuStatus::Disabled {
+            self.unclean_stop.store(true, Release);
+        } else if let Err(e) = self.halt_mcu(io) {
             match e {
                 McuWaitError::Timeout(status) => dev_warn!(
                     self.dev,
