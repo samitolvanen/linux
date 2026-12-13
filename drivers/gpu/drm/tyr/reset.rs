@@ -172,7 +172,7 @@ impl Controller {
         let ready = self.ready.lock();
         // A request lands only from Idle. Other states leave the machine as is.
         let _ = self.try_change_state(ResetState::Idle, ResetState::Pending);
-        *ready
+        *ready && self.state.load(Relaxed) == ResetState::Pending
     }
 
     /// Opens the reset path and returns whether a request is waiting.
@@ -526,8 +526,8 @@ impl ResetHandle {
         // yet started observes and claims the request. A duplicate enqueue is
         // rejected harmlessly.
         if !self.inner.controller.record_request() {
-            // Probe is still bringing the device up, so `set_ready` runs the
-            // request once it is done.
+            // Either `set_ready` runs the request once probe is done, or a
+            // reset in progress absorbs it.
             return;
         }
 
