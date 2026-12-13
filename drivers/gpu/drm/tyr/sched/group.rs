@@ -783,6 +783,22 @@ impl Group {
         };
     }
 
+    /// Stops the off-slot credit of every queue and arms `timeout_work`, so
+    /// the jobs time out while a failed resume keeps the device down.
+    pub(super) fn stop_suspend_credit(self: &Arc<Self>) {
+        for queue in self.queues.iter() {
+            queue.stop_suspend_credit();
+        }
+        self.arm_timeout();
+    }
+
+    /// Undoes `Self::stop_suspend_credit` once the device resumes.
+    pub(super) fn restart_suspend_credit(&self) {
+        for queue in self.queues.iter() {
+            queue.restart_suspend_credit();
+        }
+    }
+
     /// Terminates the group once the oldest job of a queue has run for
     /// longer than `JOB_TIMEOUT_MS`, not counting time its queue spent
     /// suspended off a CSG slot. Completes the jobs the syncobjs show

@@ -648,6 +648,7 @@ impl QueueData {
     /// Returns true from queue creation until the group's slot first goes
     /// Active, and between `Self::suspend_timeout` and `Self::resume_timeout`.
     /// The remaining budget of the queue's jobs stays the same in both cases.
+    /// Reads false while `Self::stop_suspend_credit` is in effect.
     pub(super) fn timeout_suspended(&self) -> bool {
         self.suspend_state.lock().since.is_some()
     }
@@ -708,6 +709,24 @@ impl QueueData {
         if let Some(start) = state.since.take() {
             let elapsed = Instant::<Monotonic>::now() - start;
             state.accumulated += elapsed;
+        }
+    }
+
+    /// Stops crediting off-slot time against the queue's job deadlines.
+    /// `Self::restart_suspend_credit` undoes it.
+    pub(super) fn stop_suspend_credit(&self) {
+        let mut state = self.suspend_state.lock();
+        if let Some(start) = state.since.take() {
+            state.accumulated += Instant::<Monotonic>::now() - start;
+            state.credit_stopped = true;
+        }
+    }
+
+    /// Restarts the off-slot interval `Self::stop_suspend_credit` ended.
+    pub(super) fn restart_suspend_credit(&self) {
+        let mut state = self.suspend_state.lock();
+        if core::mem::take(&mut state.credit_stopped) {
+            state.since = Some(Instant::<Monotonic>::now());
         }
     }
 }
@@ -1035,6 +1054,9 @@ struct SuspendState {
     /// Total time the queue has spent suspended off its CSG slot
     /// since creation.
     accumulated: Delta,
+    /// Set when `QueueData::stop_suspend_credit` ends an open interval,
+    /// cleared by `QueueData::restart_suspend_credit`.
+    credit_stopped: bool,
 }
 
 impl Default for SuspendState {
@@ -1042,6 +1064,7 @@ impl Default for SuspendState {
         Self {
             since: None,
             accumulated: Delta::ZERO,
+            credit_stopped: false,
         }
     }
 }
@@ -1213,6 +1236,7 @@ impl Queue {
                 suspend_state <- new_spinlock!(SuspendState {
                     since: Some(Instant::<Monotonic>::now()),
                     accumulated: Delta::ZERO,
+                    credit_stopped: false,
                 }),
                 parked: Atomic::new(false),
             }? Error),

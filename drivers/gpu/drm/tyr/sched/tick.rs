@@ -284,7 +284,7 @@ pub(crate) fn resume(tdev: &ARef<TyrDrmDevice>) {
     // Clear the suspend under the scheduler mutex, the counterpart to the
     // store in `suspend`, before reissuing work.
     let _ = tdev.with_locked_scheduler(|sched| {
-        sched.resume_failed = false;
+        sched.clear_resume_failed();
         tdev.sched_suspended.store(false, Relaxed);
         Ok(())
     });
@@ -302,7 +302,7 @@ pub(crate) fn resume(tdev: &ARef<TyrDrmDevice>) {
 /// the latch is set.
 pub(crate) fn retry_after_failed_resume(tdev: &ARef<TyrDrmDevice>) -> bool {
     let first = tdev
-        .with_locked_scheduler(|sched| Ok(!core::mem::replace(&mut sched.resume_failed, true)))
+        .with_locked_scheduler(|sched| Ok(sched.latch_resume_failed()))
         .unwrap_or(true);
     Scheduler::request_resume_retry(tdev);
     first
