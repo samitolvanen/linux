@@ -16,6 +16,12 @@
 //!                       +------------+
 //!                       | InProgress |
 //!                       +------------+
+//!                         |      ^
+//!          hardware reset |      | schedule()
+//!                         v      |
+//!                       +------------+
+//!                       | Restarting |
+//!                       +------------+
 //!                            |
 //!                            | reset done
 //!                            v
@@ -25,8 +31,11 @@
 //!
 //! Teardown:
 //!
-//!   - Idle/Pending/InProgress -> ShuttingDown
+//!   - Idle/Pending/InProgress/Restarting -> ShuttingDown
 //! ```
+//!
+//! A worker that finishes in `InProgress` moves the state to `Pending`
+//! and queues the next reset, at most once in a row.
 //!
 //! A readiness gate holds a request recorded during probe at `Pending`
 //! until `set_ready` enqueues the worker.
@@ -81,10 +90,14 @@ enum ResetState {
     Idle = 0,
     /// A reset request is recorded and waiting to be claimed by the worker.
     Pending = 1,
-    /// Worker has claimed the request and is resetting hardware.
+    /// Worker has claimed the request and is resetting hardware, or is
+    /// restarting the scheduler with another reset requested.
     InProgress = 2,
     /// Teardown has started and no new reset request may start.
     ShuttingDown = 3,
+    /// Worker has reset the hardware and is restarting the scheduler. A
+    /// request recorded now returns the state to `InProgress`.
+    Restarting = 4,
 }
 
 // SAFETY: `ResetState` and `i32` have the same size and alignment, and are
@@ -117,6 +130,9 @@ struct Controller {
     /// Gate closed around the reset so VM updates and address-space
     /// operations drain before the hardware is wiped.
     gate: Arc<HwGate>,
+    /// Whether the worker's last reset queued another one. A claim by the
+    /// resume path clears it.
+    requeued: Atomic<bool>,
     /// Work item backing async reset processing.
     #[pin]
     work: Work<Controller>,
@@ -147,6 +163,7 @@ impl Controller {
                 ready <- new_mutex!(false),
                 resumed <- new_mutex!(false),
                 gate,
+                requeued: Atomic::new(false),
                 work <- kernel::new_work!("tyr::reset"),
             }),
             GFP_KERNEL,
@@ -165,7 +182,10 @@ impl Controller {
 
     #[inline]
     fn is_in_progress(&self) -> bool {
-        self.state.load(Relaxed) == ResetState::InProgress
+        matches!(
+            self.state.load(Relaxed),
+            ResetState::InProgress | ResetState::Restarting
+        )
     }
 
     /// Records a reset request and returns whether the worker may run it.
@@ -174,8 +194,11 @@ impl Controller {
     /// until `set_ready` enqueues a worker for it.
     fn record_request(&self) -> bool {
         let ready = self.ready.lock();
-        // A request lands only from Idle. Other states leave the machine as is.
-        let _ = self.try_change_state(ResetState::Idle, ResetState::Pending);
+        // A request lands from Idle, or from Restarting as a request for
+        // another reset. Restarting goes first, so a worker that finishes
+        // between the two attempts cannot drop the request.
+        let _ = self.try_change_state(ResetState::Restarting, ResetState::InProgress)
+            || self.try_change_state(ResetState::Idle, ResetState::Pending);
         *ready && self.state.load(Relaxed) == ResetState::Pending
     }
 
@@ -219,6 +242,25 @@ impl Controller {
     #[inline]
     fn finish_reset(&self) {
         let _ = self.try_change_state(ResetState::InProgress, ResetState::Idle);
+    }
+
+    /// Marks the hardware reset done, so a later request needs another reset.
+    #[inline]
+    fn begin_restart(&self) {
+        let _ = self.try_change_state(ResetState::InProgress, ResetState::Restarting);
+    }
+
+    /// Ends a restart and returns whether a request is left pending.
+    #[inline]
+    fn finish_restart(&self, requeue: bool) -> bool {
+        if self.try_change_state(ResetState::Restarting, ResetState::Idle) {
+            false
+        } else if requeue {
+            self.try_change_state(ResetState::InProgress, ResetState::Pending)
+        } else {
+            let _ = self.try_change_state(ResetState::InProgress, ResetState::Idle);
+            false
+        }
     }
 
     fn begin_teardown(&self) {
@@ -281,6 +323,7 @@ impl Controller {
         tdev.cancel_fw_ping();
         let parked = tick::pre_reset(&tdev);
         let reset_result = run_hw_reset(&tdev, self.pdev.as_ref(), &self.iomem, &self.gate);
+        self.begin_restart();
 
         // Latched before the sweep below, so a concurrent group create
         // cannot slip past both.
@@ -295,9 +338,14 @@ impl Controller {
             Err(_) => dev_err!(self.pdev.as_ref(), "GPU reset cycle failed.\n"),
         }
 
-        self.finish_reset();
-
-        if reset_result.is_ok() {
+        // Let the next reset restart the tick, so no group binds before it.
+        // Requeue only once in a row, so the tick, and with it the job
+        // timeouts, cannot be held off indefinitely.
+        let requeue = self.finish_restart(!self.requeued.load(Relaxed));
+        self.requeued.store(requeue, Relaxed);
+        if requeue {
+            tdev.reset.schedule();
+        } else if reset_result.is_ok() {
             // With the machine back to idle, rebind the evicted groups and
             // drain the firmware events that arrived during the reset.
             tick::resume(&tdev);
@@ -434,7 +482,12 @@ impl ResetHandle {
     /// with a full firmware reload) and closes the cycle with
     /// `Self::complete_claimed`.
     pub(crate) fn claim_pending(&self) -> bool {
-        self.inner.controller.claim_pending()
+        let controller = &self.inner.controller;
+        let claimed = controller.claim_pending();
+        if claimed {
+            controller.requeued.store(false, Relaxed);
+        }
+        claimed
     }
 
     /// Completes a reset cycle claimed with `Self::claim_pending`.
@@ -487,7 +540,9 @@ impl ResetHandle {
 
     /// Schedules a GPU reset on the dedicated workqueue.
     ///
-    /// A reset that is already pending or in progress absorbs new requests.
+    /// A reset that is already pending, or in progress before its hardware
+    /// reset is done, absorbs new requests. A request after the hardware
+    /// reset queues one more reset, which absorbs new requests until it is done.
     pub(crate) fn schedule(&self) {
         let Some(tdev) = self.inner.controller.device() else {
             return;
@@ -498,7 +553,7 @@ impl ResetHandle {
         // rejected harmlessly.
         if !self.inner.controller.record_request() {
             // Either `set_ready` runs the request once probe is done, or a
-            // reset in progress absorbs it.
+            // reset in progress absorbs it or queues it when it finishes.
             return;
         }
 
