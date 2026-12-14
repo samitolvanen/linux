@@ -886,6 +886,8 @@ impl platform::Driver for TyrPlatformDriver {
             let stacks_clk = OptionalClk::get(pdev.as_ref(), Some(c"stacks"))?;
             let coregroup_clk = OptionalClk::get(pdev.as_ref(), Some(c"coregroup"))?;
 
+            let mali_regulator = Regulator::<regulator::Enabled>::get(pdev.as_ref(), c"mali")?;
+
             let mut clks = Clocks {
                 core: core_clk,
                 stacks: stacks_clk,
@@ -893,8 +895,6 @@ impl platform::Driver for TyrPlatformDriver {
                 gated: true,
             };
             clks.ungate()?;
-
-            let mali_regulator = Regulator::<regulator::Enabled>::get(pdev.as_ref(), c"mali")?;
 
             let request = pdev.io_request_by_index(0).ok_or(ENODEV)?;
             let mmio_phys_addr = request.start();
