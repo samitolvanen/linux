@@ -91,9 +91,26 @@ fn resume_hw_components(
     }
 }
 
-/// Failure path of `resume`. The PM core records the error in
-/// `power.runtime_error` and the device stays suspended. Latches the
-/// device unusable, powers the hardware down and fails every group.
+/// Latches a failed resume so the tick keeps asking for another resume,
+/// logging only the first failure.
+fn latch_resume_failure(
+    dev: &platform::Device<Bound>,
+    data: Pin<&TyrPlatformDriverData>,
+    e: Error,
+) -> Error {
+    if sched::tick::retry_after_failed_resume(&data.device) {
+        dev_err!(
+            dev.as_ref(),
+            "Runtime resume failed, device left in the suspended state: {:?}\n",
+            e
+        );
+    }
+    e
+}
+
+/// Failure path of `resume`. The device is returned to the suspended
+/// state so a later resume retries from a known point. Suspends the
+/// hardware first so nothing touches the gated block.
 fn fail_resume(
     dev: &platform::Device<Bound>,
     data: Pin<&TyrPlatformDriverData>,
@@ -101,23 +118,10 @@ fn fail_resume(
 ) -> Error {
     let tdev = &data.device;
 
-    dev_err!(
-        dev.as_ref(),
-        "Runtime resume failed, device is unusable: {:?}\n",
-        e
-    );
-
-    tdev.mark_unusable();
-
+    let e = latch_resume_failure(dev, data, e);
     suspend_hw_components(dev, data);
     tdev.clks.lock().gate();
     TyrDrmDeviceData::schedule_dead_mappings(tdev);
-
-    let _ = tdev.with_locked_scheduler(|sched| {
-        sched.fail_all_groups(tdev);
-        Ok(())
-    });
-
     e
 }
 
@@ -179,7 +183,13 @@ fn resume(dev: &platform::Device<Bound>, slot: Option<&DevfreqSlot>) -> Result {
         return Err(ENODEV);
     }
 
-    tdev.clks.lock().ungate()?;
+    // Bound so the clock guard drops before the latch takes the scheduler
+    // mutex. A failed `ungate` unwinds its own clocks, so this leg skips the
+    // hardware suspend.
+    let ungate_res = tdev.clks.lock().ungate();
+    if let Err(e) = ungate_res {
+        return Err(latch_resume_failure(dev, data, e));
+    }
 
     // A reset recorded while the device was suspended means the firmware state
     // cannot be trusted, so complete the reset here with a full firmware
@@ -228,8 +238,8 @@ fn resume(dev: &platform::Device<Bound>, slot: Option<&DevfreqSlot>) -> Result {
     tdev.user_mmio.lock().set_powered(tdev, true);
 
     // The work reissued below tests this flag, so clear it first. A failed
-    // resume leaves the flag set, since the device then stays unusable until
-    // unbind.
+    // resume returns before this point, and the flag stays set until a
+    // later resume succeeds.
     tdev.pm_powered_down.store(false, ordering::Release);
 
     sched::tick::resume(tdev);

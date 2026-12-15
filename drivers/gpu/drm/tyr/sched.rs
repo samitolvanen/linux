@@ -498,6 +498,10 @@ pub(crate) struct Scheduler {
 
     /// Runtime-PM usage reference held while any resident group has work.
     pub(in crate::sched) pm_ref: Option<AwakeScope>,
+    /// Latched by a failed runtime resume and cleared by a successful one.
+    /// While set, the tick releases the usage reference before asking the
+    /// PM core again, since the failed attempt's reference arms nothing.
+    pub(in crate::sched) resume_failed: bool,
 }
 
 /// The tick to schedule after marking a group runnable.
@@ -571,6 +575,7 @@ impl Scheduler {
             last_tick: Instant::<Monotonic>::now(),
             last_full_tick_jiffies: jiffies64(),
             pm_ref: None,
+            resume_failed: false,
         })
     }
 
@@ -716,6 +721,12 @@ impl Scheduler {
     /// one is already pending does not shorten the existing delay.
     pub(crate) fn request_tick(tdev: &ARef<TyrDrmDevice>) {
         TyrDrmDeviceData::schedule_periodic_tick(tdev, msecs_to_jiffies(tick::TICK_PERIOD_MS));
+    }
+
+    /// Schedules the retry of a failed runtime resume, `RESUME_RETRY_MS`
+    /// from now. Coalescing matches `Self::request_tick`.
+    pub(in crate::sched) fn request_resume_retry(tdev: &ARef<TyrDrmDevice>) {
+        TyrDrmDeviceData::schedule_periodic_tick(tdev, msecs_to_jiffies(tick::RESUME_RETRY_MS));
     }
 
     /// Apply accumulated CSG updates.
@@ -1177,10 +1188,9 @@ impl Scheduler {
 
     /// Terminates every group on the scheduler lists.
     ///
-    /// Called at unbind or after a failed GPU reset or runtime resume, when
-    /// the hardware is unusable. Every group is terminated and its fences
-    /// canceled. Nothing is bound, since the pre-reset or suspend pass
-    /// evicted every CSG slot.
+    /// Called at unbind or after a failed GPU reset, when the hardware is
+    /// unusable. Every group is terminated and its fences canceled. Nothing
+    /// is bound, since the pre-reset or suspend pass evicted every CSG slot.
     pub(crate) fn fail_all_groups(&mut self, tdev: &TyrDrmDevice) {
         for prio in 0..GROUP_PRIORITY_COUNT {
             Self::terminate_list(&mut self.runnable_groups[prio]);

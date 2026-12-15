@@ -518,9 +518,9 @@ pub(crate) struct TyrDrmDeviceData {
     /// cannot serve instead, since resume clears it.
     pub(crate) unbinding: Atomic<bool>,
 
-    /// Set when a GPU reset or a runtime resume fails, or at unbind, and
-    /// never cleared. `Relaxed` suffices, since `create_group` reads it
-    /// under the scheduler lock that orders it against the group sweep.
+    /// Set when a GPU reset fails, or at unbind, and never cleared.
+    /// `Relaxed` suffices, since `create_group` reads it under the scheduler
+    /// lock that orders it against the group sweep.
     unusable: Atomic<bool>,
 
     pub(crate) probe_gate: Arc<ProbeGate>,
@@ -578,8 +578,7 @@ impl TyrDrmDeviceData {
         Some(ret)
     }
 
-    /// Returns whether a failed reset, a failed resume or unbind has left the
-    /// device unusable.
+    /// Returns whether a failed reset or unbind has left the device unusable.
     pub(crate) fn is_unusable(&self) -> bool {
         self.unusable.load(Relaxed)
     }

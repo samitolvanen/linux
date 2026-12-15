@@ -65,6 +65,11 @@ const TEARDOWN_ARRAY_SIZE: usize = MAX_CSGS;
 /// Period between two consecutive scheduler ticks, in milliseconds.
 pub(crate) const TICK_PERIOD_MS: u32 = 10;
 
+/// Delay between retries of a failed runtime resume. A failed attempt waits
+/// out the one-second MCU halt poll in its unwind, so retrying at the
+/// scheduler tick period would churn the PM usage count for no extra attempt.
+pub(crate) const RESUME_RETRY_MS: u32 = 1000;
+
 /// A policy action taken during scheduler rule evaluation.
 #[derive(Copy, Clone)]
 enum Action {
@@ -142,23 +147,28 @@ pub(crate) fn tick_step(tdev: &ARef<TyrDrmDevice>) -> Result {
     // device is down the tick defers, holding a usage reference for any
     // runnable work so the asynchronous resume reissues the tick.
     let Some(_active) = tdev.pm_get_if_active() else {
-        let resume_pending = tdev.with_locked_scheduler(|sched| {
+        let (resume_pending, resume_failed) = tdev.with_locked_scheduler(|sched| {
+            // A reference taken against a failing resume arms nothing, so
+            // release it before asking.
+            if sched.resume_failed {
+                sched.pm_ref = None;
+            }
             if sched.pm_ref.is_none() && sched.has_runnable_groups() {
                 sched.pm_ref = tdev.sched_pm_get();
             }
-            Ok(sched.pm_ref.is_some())
+            Ok((sched.pm_ref.is_some(), sched.resume_failed))
         })?;
 
         // A denied token with a held reference means a resume is in flight
         // and this tick may be its kick, so re-arm a tick period out rather
         // than spinning against the resume's own immediate tick. The driver
         // flags cover the force-suspend window `pm_suspended` misses.
-        if resume_pending
-            && !tdev.pm_suspended()
-            && !tdev.pm_powered_down()
-            && !tdev.sched_suspended.load(ordering::Relaxed)
-        {
-            Scheduler::request_tick(tdev);
+        if !tdev.sched_suspended.load(ordering::Relaxed) {
+            if resume_failed && resume_pending {
+                Scheduler::request_resume_retry(tdev);
+            } else if resume_pending && !tdev.pm_suspended() && !tdev.pm_powered_down() {
+                Scheduler::request_tick(tdev);
+            }
         }
         return Ok(());
     };
@@ -279,13 +289,29 @@ pub(crate) fn suspend(tdev: &ARef<TyrDrmDevice>) {
 pub(crate) fn resume(tdev: &ARef<TyrDrmDevice>) {
     // Clear the suspend under the scheduler mutex, the counterpart to the
     // store in `suspend`, before reissuing work.
-    let _ = tdev.with_locked_scheduler(|_sched| {
+    let _ = tdev.with_locked_scheduler(|sched| {
+        sched.resume_failed = false;
         tdev.sched_suspended.store(false, ordering::Relaxed);
         Ok(())
     });
     TyrDrmDeviceData::schedule_sync_upd(tdev);
     TyrDrmDeviceData::schedule_tick(tdev);
     Scheduler::request_tick(tdev);
+}
+
+/// Latches a failed runtime resume and arms a retry. Returns whether this
+/// is the first failure since the last successful resume.
+///
+/// The tick and the submit path ask the PM core to resume only when the
+/// scheduler holds no usage reference. Clearing the reference here would
+/// race the core's own status update, so the tick clears it instead while
+/// the latch is set.
+pub(crate) fn retry_after_failed_resume(tdev: &ARef<TyrDrmDevice>) -> bool {
+    let first = tdev
+        .with_locked_scheduler(|sched| Ok(!core::mem::replace(&mut sched.resume_failed, true)))
+        .unwrap_or(true);
+    Scheduler::request_resume_retry(tdev);
+    first
 }
 
 /// Recovers the scheduler after a system resume. Runtime PM stays disabled
