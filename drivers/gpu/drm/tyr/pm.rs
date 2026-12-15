@@ -118,11 +118,11 @@ fn fail_resume(
 ) -> Error {
     let tdev = &data.device;
 
-    let e = latch_resume_failure(dev, data, e);
     suspend_hw_components(dev, data);
     tdev.clks.lock().gate();
     TyrDrmDeviceData::schedule_dead_mappings(tdev);
-    e
+    // The latch arms the retry, so it comes last.
+    latch_resume_failure(dev, data, e)
 }
 
 /// Stops every driver path that reaches the GPU, then powers the hardware

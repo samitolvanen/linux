@@ -387,9 +387,7 @@ pub(crate) struct TyrDrmDeviceData {
 
     /// Set while the scheduler-level runtime suspend is in effect, from the
     /// start of the tick suspend until resume. Written under the scheduler
-    /// mutex, so tick paths re-check it there. Also read without the lock
-    /// in the tick re-arm gate, where a stale value only costs a redundant
-    /// tick.
+    /// mutex, so tick paths re-check it there.
     pub(crate) sched_suspended: Atomic<bool>,
 
     /// Set when a resident group may have become idle. The submit path then
@@ -763,6 +761,12 @@ impl TyrDrmDeviceData {
     /// context.
     pub(crate) fn cancel_fw_ping(&self) {
         let _ = self.fw_ping_work.cancel_sync();
+    }
+
+    /// Cancels the pending periodic tick and waits for an in-flight one.
+    /// Must run in process context.
+    pub(crate) fn cancel_periodic_tick(&self) {
+        let _ = self.periodic_tick_work.cancel_sync();
     }
 
     /// Stops the gated work items and waits for the in-flight runs.
