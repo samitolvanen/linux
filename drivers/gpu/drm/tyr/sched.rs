@@ -708,8 +708,39 @@ impl Scheduler {
             inner.list_state = GroupListState::Idle;
         });
 
+        if self.resume_failed {
+            group.stop_suspend_credit();
+        }
+
         self.idle_groups[priority].push_back(list_arc);
         Ok(())
+    }
+
+    /// Latches a failed runtime resume, stops the off-slot credit of every
+    /// listed group and returns whether the latch was clear. No group is on a
+    /// CSG slot at that point, so the scheduler lists hold every group that
+    /// can still run.
+    pub(in crate::sched) fn latch_resume_failed(&mut self) -> bool {
+        if core::mem::replace(&mut self.resume_failed, true) {
+            return false;
+        }
+        let lists = Iterator::chain(self.runnable_groups.iter(), &self.idle_groups);
+        for group in lists.flatten() {
+            group.stop_suspend_credit();
+        }
+        true
+    }
+
+    /// Clears a latched resume failure and restarts the off-slot credit that
+    /// `Self::latch_resume_failed` stopped.
+    pub(in crate::sched) fn clear_resume_failed(&mut self) {
+        if !core::mem::take(&mut self.resume_failed) {
+            return;
+        }
+        let lists = Iterator::chain(self.runnable_groups.iter(), &self.idle_groups);
+        for group in lists.flatten() {
+            group.restart_suspend_credit();
+        }
     }
 
     /// Schedules the next scheduler tick `TICK_PERIOD_MS` from now.

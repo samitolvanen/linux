@@ -318,6 +318,9 @@ struct SuspendState {
     /// Total time the queue has spent suspended off its CSG slot
     /// since creation.
     accumulated: Delta,
+    /// Set when `QueueData::stop_suspend_credit` ends an open interval,
+    /// cleared by `QueueData::restart_suspend_credit`.
+    credit_stopped: bool,
 }
 
 impl Default for SuspendState {
@@ -325,6 +328,7 @@ impl Default for SuspendState {
         Self {
             since: None,
             accumulated: Delta::ZERO,
+            credit_stopped: false,
         }
     }
 }
@@ -922,7 +926,8 @@ impl QueueData {
     /// Atomic snapshot of `(accumulated, in_flight_since)` for the
     /// timeout stage. The returned `since` is `Some(t)` when the queue
     /// is currently suspended off its CSG slot; `t` is the monotonic
-    /// instant at which that suspend interval began.
+    /// instant at which that suspend interval began. Reads `None` while
+    /// `Self::stop_suspend_credit` is in effect.
     fn suspend_snapshot(&self) -> (Delta, Option<Instant<Monotonic>>) {
         let state = self.suspend_state.lock();
         (state.accumulated, state.since)
@@ -966,6 +971,24 @@ impl QueueData {
         if let Some(start) = state.since.take() {
             let elapsed = Instant::<Monotonic>::now() - start;
             state.accumulated += elapsed;
+        }
+    }
+
+    /// Stops crediting off-slot time against the queue's job deadlines.
+    /// `Self::restart_suspend_credit` undoes it.
+    pub(super) fn stop_suspend_credit(&self) {
+        let mut state = self.suspend_state.lock();
+        if let Some(start) = state.since.take() {
+            state.accumulated += Instant::<Monotonic>::now() - start;
+            state.credit_stopped = true;
+        }
+    }
+
+    /// Restarts the off-slot interval `Self::stop_suspend_credit` ended.
+    pub(super) fn restart_suspend_credit(&self) {
+        let mut state = self.suspend_state.lock();
+        if core::mem::take(&mut state.credit_stopped) {
+            state.since = Some(Instant::<Monotonic>::now());
         }
     }
 }
@@ -1377,6 +1400,7 @@ impl Queue {
                 suspend_state <- new_mutex!(SuspendState {
                     since: Some(Instant::<Monotonic>::now()),
                     accumulated: Delta::ZERO,
+                    credit_stopped: false,
                 }),
                 head_clock <- new_spinlock!(None),
             }),

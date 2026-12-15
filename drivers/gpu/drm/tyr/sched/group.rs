@@ -816,6 +816,22 @@ impl Group {
         QueueIdx::all().zip(self.queues.iter())
     }
 
+    /// Stops the off-slot credit of every queue and rechecks its pipeline,
+    /// so the jobs time out while a failed resume keeps the device down.
+    pub(super) fn stop_suspend_credit(&self) {
+        for queue in self.queues.iter() {
+            queue.stop_suspend_credit();
+            queue.wake();
+        }
+    }
+
+    /// Undoes `Self::stop_suspend_credit` once the device resumes.
+    pub(super) fn restart_suspend_credit(&self) {
+        for queue in self.queues.iter() {
+            queue.restart_suspend_credit();
+        }
+    }
+
     pub(crate) fn task_pid(&self) -> Pid {
         self.task_info.pid
     }
