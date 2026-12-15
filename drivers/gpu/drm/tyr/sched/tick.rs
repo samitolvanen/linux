@@ -1228,6 +1228,10 @@ impl<'a> Tick<'a> {
 
         let res = self.unbind_evicted_groups(data, evicted, &mut context);
 
+        self.sched.resched_target = None;
+        self.sched.used_csg_slot_count = 0;
+        data.might_have_idle_groups.store(false, ordering::Relaxed);
+
         if self.sched.has_runnable_groups() {
             TyrDrmDeviceData::schedule_tick(data);
         }
