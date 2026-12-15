@@ -66,6 +66,7 @@ const TEARDOWN_ARRAY_SIZE: usize = MAX_CSGS;
 pub(crate) const TICK_PERIOD_MS: u32 = 10;
 
 /// Delay between retries of a runtime resume the suspended scheduler waits on.
+/// A requested resume still missing after this long counts as failed.
 pub(crate) const RESUME_RETRY_MS: u32 = 1000;
 
 /// A policy action taken during scheduler rule evaluation.
@@ -147,18 +148,38 @@ pub(crate) fn tick_step(tdev: &ARef<TyrDrmDevice>) -> Result {
     let Some(_active) = tdev.pm_get_if_active() else {
         let (resume_pending, sched_suspended) = tdev.with_locked_scheduler(|sched| {
             let sched_suspended = tdev.sched_suspended.load(ordering::Relaxed);
+            // A resume that fails before the driver's resume callback runs,
+            // such as a PM domain that fails to power on, latches nothing.
+            let overdue = sched.resume_wait_start.is_some_and(|start| {
+                jiffies64().wrapping_sub(start) >= msecs_to_jiffies(RESUME_RETRY_MS) as u64
+            });
+            if sched_suspended
+                && overdue
+                && sched.pm_ref.is_some()
+                && tdev.pm_suspended()
+                && sched.latch_resume_failed()
+            {
+                dev_err!(
+                    tdev.as_ref(),
+                    "Runtime resume not completed within {} ms, device left in the suspended state\n",
+                    RESUME_RETRY_MS
+                );
+            }
             // A reference taken against a failing resume arms nothing, so
-            // release it before asking.
-            if sched.resume_failed {
+            // release it and ask again a retry period after the last ask.
+            if sched.resume_failed && overdue {
                 sched.pm_ref = None;
+                sched.resume_wait_start = None;
             }
             if sched.pm_ref.is_none() && sched.has_runnable_groups() {
                 sched.pm_ref = tdev.sched_pm_get();
+                sched.resume_wait_start = None;
             }
             // Only a successful resume ends the suspend and reissues the tick,
             // and a failed one may queue no new attempt, so keep a retry armed.
             // Arming it under the mutex orders it before the cancel in `resume`.
             if sched_suspended && sched.pm_ref.is_some() {
+                sched.resume_wait_start.get_or_insert_with(jiffies64);
                 Scheduler::request_resume_retry(tdev);
             }
             Ok((sched.pm_ref.is_some(), sched_suspended))
@@ -311,7 +332,10 @@ pub(crate) fn resume(tdev: &ARef<TyrDrmDevice>) {
 /// the latch is set.
 pub(crate) fn retry_after_failed_resume(tdev: &ARef<TyrDrmDevice>) -> bool {
     let first = tdev
-        .with_locked_scheduler(|sched| Ok(sched.latch_resume_failed()))
+        .with_locked_scheduler(|sched| {
+            sched.resume_wait_start.get_or_insert_with(jiffies64);
+            Ok(sched.latch_resume_failed())
+        })
         .unwrap_or(true);
     Scheduler::request_resume_retry(tdev);
     first
