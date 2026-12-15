@@ -243,12 +243,13 @@ pub(crate) fn suspend(tdev: &ARef<TyrDrmDevice>) {
     let mut teardown_groups: [Option<Arc<Group>>; TEARDOWN_ARRAY_SIZE] =
         [const { None }; TEARDOWN_ARRAY_SIZE];
     let mut evicted_groups: [Option<Arc<Group>>; MAX_CSGS] = [const { None }; MAX_CSGS];
+    let mut dead_groups = List::<Group, 0>::new();
 
     let result = tdev.with_locked_scheduler(|sched| {
         // Record the suspend under the scheduler mutex so tick paths that
         // re-check it there observe it once the eviction below begins.
         tdev.sched_suspended.store(true, ordering::Relaxed);
-        Tick::new(sched, &mut teardown_groups, &mut evicted_groups).suspend(tdev)
+        Tick::new(sched, &mut teardown_groups, &mut evicted_groups).suspend(tdev, &mut dead_groups)
     });
     if let Err(e) = result {
         pr_err!("scheduler suspend failed: {}\n", e.to_errno());
@@ -260,6 +261,11 @@ pub(crate) fn suspend(tdev: &ARef<TyrDrmDevice>) {
         let Some(group) = slot.take() else {
             break;
         };
+        group.schedule_term();
+    }
+
+    while let Some(list_arc) = dead_groups.pop_front() {
+        let group: Arc<Group> = list_arc.into_arc();
         group.schedule_term();
     }
 
@@ -1098,8 +1104,10 @@ impl<'a> Tick<'a> {
     ///
     /// Like `halt_and_unbind_evicted_groups` with nothing kept, but leaves no
     /// group bound even on failure. The L2/LSC caches are then cleaned so the
-    /// firmware-written suspend buffers reach memory before power loss.
-    fn suspend(&mut self, data: &ARef<TyrDrmDevice>) -> Result<()> {
+    /// firmware-written suspend buffers reach memory before power loss. If
+    /// the clean fails, the terminated suspended groups move to `dead` for
+    /// the caller to tear down after the mutex is released.
+    fn suspend(&mut self, data: &ARef<TyrDrmDevice>, dead: &mut List<Group, 0>) -> Result<()> {
         let mut context = CsgUpdateContext::new();
 
         let evicted = self.stage_evictions(data, 0, &mut context);
@@ -1129,18 +1137,30 @@ impl<'a> Tick<'a> {
 
         if data.mmu.flush_caches().is_err() {
             pr_err!("cache clean on suspend failed, terminating suspended groups\n");
-            let lists = Iterator::chain(self.sched.runnable_groups.iter(), &self.sched.idle_groups);
-            for group in lists.flatten() {
-                let suspended = group.with_locked_inner(|inner| {
-                    let suspended = inner.state == State::Suspended;
+            let lists = Iterator::chain(
+                self.sched.runnable_groups.iter_mut(),
+                &mut self.sched.idle_groups,
+            );
+            for list in lists {
+                let mut cursor = list.cursor_front();
+                while let Some(peek) = cursor.peek_next() {
+                    let suspended = peek.arc().with_locked_inner(|inner| {
+                        let suspended = inner.state == State::Suspended;
+                        if suspended {
+                            inner.list_state = GroupListState::None;
+                            inner.terminate_evicted_by_timeout();
+                        }
+                        suspended
+                    });
                     if suspended {
-                        inner.terminate_evicted_by_timeout();
+                        dead.push_back(peek.remove());
+                    } else {
+                        cursor.move_next();
                     }
-                    suspended
-                });
-                if suspended {
-                    Arc::from(group).schedule_term();
                 }
+            }
+            for group in dead.iter() {
+                self.sched.remove_group_from_wait_list(&group);
             }
             let csg_slot_manager = data.csg_slot_manager.lock();
             for i in 0..MAX_CSGS {
