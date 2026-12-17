@@ -43,6 +43,7 @@
 //!   `Submitted` the job advances; on `NoResources` it stays and is retried
 //!   once a later stage advances a job, on a later tick, or on
 //!   [`JobQueue::wake`]; on `Err` it is retired to Done.
+//!   `NoResourcesFor` also retries the submit after a delay.
 //!   A callback on the public submit fence ensures a tick fires when the
 //!   driver eventually signals it.
 //!
@@ -512,6 +513,10 @@ pub enum SubmitResult<FD: DriverDmaFenceOps> {
     /// check, which is triggered by job completions, new submissions, or
     /// [`JobQueue::wake`].
     NoResources(DriverDmaFence<FD, Published>),
+    /// Like [`SubmitResult::NoResources`], and the pipeline also retries
+    /// after the given delay through the stage timer. A stage timer already
+    /// pending is not shortened.
+    NoResourcesFor(DriverDmaFence<FD, Published>, Jiffies),
 }
 
 /// A read-only reference to a submitted job, provided to the driver's submit
@@ -543,9 +548,9 @@ pub trait QueueOps: Send + Sync + 'static {
     /// `fence` is owned by the call. On [`SubmitResult::Submitted`] the driver
     /// takes ownership and must eventually call [`DriverDmaFence::signal`]
     /// (directly or via a callback) when the job completes or fails. On
-    /// [`SubmitResult::NoResources`] the fence is returned to the queue for
-    /// the next retry. On `Err(..)` the driver must signal `fence` with the
-    /// error before returning.
+    /// [`SubmitResult::NoResources`] or [`SubmitResult::NoResourcesFor`] the
+    /// fence is returned to the queue for the next retry. On `Err(..)` the
+    /// driver must signal `fence` with the error before returning.
     fn submit(
         &self,
         job: &JobRef<'_, Self::Job>,
@@ -1306,9 +1311,9 @@ impl<T: QueueOps> JobQueueInner<T> {
 
     /// Exec-stage helper: call the driver's submit handler.
     ///
-    /// Returns `Advance` on `Submitted`, `Wait` on `NoResources`, and
-    /// `TimedOut(e)` on a driver error. Drops `guard` before calling the
-    /// driver.
+    /// Returns `Advance` on `Submitted`, `Wait` on `NoResources`, `WaitFor` on
+    /// `NoResourcesFor`, and `TimedOut(e)` on a driver error. Drops `guard`
+    /// before calling the driver.
     fn process_exec(self: &Arc<Self>, mut guard: FifoGuard<'_, T>, entry_idx: u32) -> StageAdvance {
         let Some(XaEntry::Live(entry)) = guard.get_mut(entry_idx as usize) else {
             pr_err!(
@@ -1373,15 +1378,10 @@ impl<T: QueueOps> JobQueueInner<T> {
                 StageAdvance::Advance
             }
             Ok(SubmitResult::NoResources(fence)) => {
-                // Return the fence for the next attempt.
-                {
-                    let mut guard = self.fifo.lock();
-                    if let Some(XaEntry::Live(entry)) = guard.get_mut(entry_idx as usize) {
-                        entry.submit_fence_drv = Some(fence);
-                        entry.prealloc_progress_cb = uninit_box;
-                    }
-                }
-                self.pipeline_wait_or_timeout(entry_idx)
+                self.retry_submit(entry_idx, fence, uninit_box, None)
+            }
+            Ok(SubmitResult::NoResourcesFor(fence, retry)) => {
+                self.retry_submit(entry_idx, fence, uninit_box, Some(retry))
             }
             Err(e) => {
                 // Driver must have set the error on `fence` before returning
@@ -1394,6 +1394,36 @@ impl<T: QueueOps> JobQueueInner<T> {
                 );
                 StageAdvance::TimedOut(e)
             }
+        }
+    }
+
+    /// Exec-stage helper: return the fence and the callback storage of a
+    /// blocked submit to its entry, and wait for the next attempt, at most
+    /// `retry` if given.
+    fn retry_submit(
+        &self,
+        entry_idx: u32,
+        fence: DriverDmaFence<T::FenceData, Published>,
+        uninit_box: Option<
+            KBox<core::mem::MaybeUninit<FenceCallbackRegistration<ProgressCallback<T>>>>,
+        >,
+        retry: Option<Jiffies>,
+    ) -> StageAdvance {
+        {
+            let mut guard = self.fifo.lock();
+            if let Some(XaEntry::Live(entry)) = guard.get_mut(entry_idx as usize) {
+                entry.submit_fence_drv = Some(fence);
+                entry.prealloc_progress_cb = uninit_box;
+            }
+        }
+        let wait = self.pipeline_wait_or_timeout(entry_idx);
+        let Some(retry) = retry else {
+            return wait;
+        };
+        match wait {
+            StageAdvance::Wait => StageAdvance::WaitFor(retry),
+            StageAdvance::WaitFor(delay) => StageAdvance::WaitFor(delay.min(retry)),
+            other => other,
         }
     }
 
@@ -2029,7 +2059,7 @@ impl<T: QueueOps> JobQueue<T> {
     }
 
     /// Schedules a progress check to retry a submit that returned
-    /// [`SubmitResult::NoResources`].
+    /// [`SubmitResult::NoResources`] or [`SubmitResult::NoResourcesFor`].
     ///
     /// Drivers call this when a resource the submit waits for frees up
     /// without a later stage advancing a job. It leaves a park in place, so a
