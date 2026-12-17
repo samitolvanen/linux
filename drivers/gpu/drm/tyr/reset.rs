@@ -95,8 +95,9 @@ enum ResetState {
     InProgress = 2,
     /// Teardown has started and no new reset request may start.
     ShuttingDown = 3,
-    /// Worker has reset the hardware and is restarting the scheduler. A
-    /// request recorded now returns the state to `InProgress`.
+    /// Worker has reset the hardware and is restarting the scheduler, or
+    /// resume is reloading the firmware for a claimed request. A request
+    /// recorded now returns the state to `InProgress`.
     Restarting = 4,
 }
 
@@ -244,7 +245,8 @@ impl Controller {
         let _ = self.try_change_state(ResetState::InProgress, ResetState::Idle);
     }
 
-    /// Marks the hardware reset done, so a later request needs another reset.
+    /// Moves a claimed reset to `Restarting`, so a later request needs another
+    /// reset.
     #[inline]
     fn begin_restart(&self) {
         let _ = self.try_change_state(ResetState::InProgress, ResetState::Restarting);
@@ -480,7 +482,8 @@ impl ResetHandle {
     /// Returns `true` if a pending request was claimed. The caller then
     /// performs the reset work itself (the resume path completes it
     /// with a full firmware reload) and closes the cycle with
-    /// `Self::complete_claimed`.
+    /// `Self::complete_claimed`, or with `Self::finish_restart` after
+    /// `Self::begin_restart`.
     pub(crate) fn claim_pending(&self) -> bool {
         let controller = &self.inner.controller;
         let claimed = controller.claim_pending();
@@ -493,6 +496,18 @@ impl ResetHandle {
     /// Completes a reset cycle claimed with `Self::claim_pending`.
     pub(crate) fn complete_claimed(&self) {
         self.inner.controller.finish_reset()
+    }
+
+    /// Marks a reset claimed with `Self::claim_pending` as restarting, so a
+    /// later request needs another reset.
+    pub(crate) fn begin_restart(&self) {
+        self.inner.controller.begin_restart()
+    }
+
+    /// Ends a restart begun with `Self::begin_restart` and returns whether a
+    /// request is left pending.
+    pub(crate) fn finish_restart(&self, requeue: bool) -> bool {
+        self.inner.controller.finish_restart(requeue)
     }
 
     /// Marks the end of a runtime resume.
@@ -542,7 +557,9 @@ impl ResetHandle {
     ///
     /// A reset that is already pending, or in progress before its hardware
     /// reset is done, absorbs new requests. A request after the hardware
-    /// reset queues one more reset, which absorbs new requests until it is done.
+    /// reset, or during the hardware bring-up of a resume that completes a
+    /// claimed reset, queues one more reset, which absorbs new requests until
+    /// it is done.
     pub(crate) fn schedule(&self) {
         let Some(tdev) = self.inner.controller.device() else {
             return;

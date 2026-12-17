@@ -195,6 +195,9 @@ fn resume(dev: &platform::Device<Bound>, slot: Option<&DevfreqSlot>) -> Result {
     // cannot be trusted, so complete the reset here with a full firmware
     // reload instead of the fast resident-section reboot.
     let pending_reset = tdev.reset.claim_pending();
+    if pending_reset {
+        tdev.reset.begin_restart();
+    }
 
     let hw = if pending_reset || tdev.fw.needs_reload() {
         resume_hw_components(dev, data, true)
@@ -210,7 +213,7 @@ fn resume(dev: &platform::Device<Bound>, slot: Option<&DevfreqSlot>) -> Result {
     };
 
     if pending_reset {
-        tdev.reset.complete_claimed();
+        let _ = tdev.reset.finish_restart(true);
     }
 
     if let Err(e) = hw {
