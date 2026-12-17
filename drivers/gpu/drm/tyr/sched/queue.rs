@@ -333,12 +333,13 @@ impl Default for SuspendState {
     }
 }
 
-/// Timeout start of the job at the head of the completion stage.
+/// Timeout start of the job at the head of the completion stage, or of a
+/// submit that waits for ring space.
 #[derive(Clone, Copy)]
 struct HeadClock {
-    /// Job counter of the head.
+    /// Job counter of the timed job.
     counter: u64,
-    /// When the job became the head.
+    /// When the timeout started.
     since: Instant<Monotonic>,
     /// Queue suspend time at `since`.
     suspended: Delta,
@@ -377,6 +378,9 @@ pub(crate) struct QueueData {
     /// Timeout start of the completion-stage head.
     #[pin]
     head_clock: SpinLock<Option<HeadClock>>,
+    /// Timeout start of a submit that waits for ring space.
+    #[pin]
+    ring_clock: SpinLock<Option<HeadClock>>,
 }
 
 impl QueueData {
@@ -736,6 +740,13 @@ impl QueueData {
         true
     }
 
+    /// Returns whether a pushed submit fence has not signaled yet.
+    fn has_live_fence(&self) -> bool {
+        let pending = self.pending_submit_fences.lock();
+        let head = pending.head;
+        pending.vec.iter().skip(head).any(|e| e.fence.is_some())
+    }
+
     /// Signals `fence`, which was never pushed, with `err`. Hands it back
     /// instead while an older pending fence is live.
     fn signal_unpushed_fence(
@@ -947,6 +958,32 @@ impl QueueData {
         }
     }
 
+    /// Returns how long the submit with job counter `counter` has waited for
+    /// ring space, not counting the time the queue spent off its CSG slot, and
+    /// whether the queue is off its slot. A new counter starts the wait.
+    fn ring_wait_elapsed(&self, counter: u64) -> (Jiffies, bool) {
+        let (accumulated, in_flight_since) = self.suspend_snapshot();
+        let now = Instant::<Monotonic>::now();
+        let mut suspended = accumulated;
+        if let Some(start) = in_flight_since {
+            suspended += now - start;
+        }
+        let clock = {
+            let mut ring = self.ring_clock.lock();
+            match *ring {
+                Some(clock) if clock.counter == counter => clock,
+                _ => *ring.insert(HeadClock {
+                    counter,
+                    since: now,
+                    suspended,
+                }),
+            }
+        };
+        let waited = (now - clock.since) - (suspended - clock.suspended);
+        let ms = u32::try_from(waited.as_millis().max(0)).unwrap_or(u32::MAX);
+        (msecs_to_jiffies(ms), in_flight_since.is_some())
+    }
+
     /// Marks the queue as suspended off its CSG slot.
     ///
     /// Records the current monotonic instant so a later
@@ -1064,6 +1101,44 @@ impl TyrQueueOps {
         arm_extract_event(&tdev.fw, csg_id, job.queue_index)?;
         space
     }
+
+    /// Defers `job` until its ring has room. With no older job in flight, the
+    /// wait times out the group after `JOB_TIMEOUT_MS`, not counting the time
+    /// the queue spends off its CSG slot.
+    fn wait_ring_space(
+        &self,
+        job: &JobRef<'_, QueueJob>,
+        fence: DriverDmaFence<QueueFenceData, Published>,
+    ) -> SubmitResult<QueueFenceData> {
+        // The job in flight bounds the wait with its own timeout.
+        if self.data.has_live_fence() {
+            return SubmitResult::NoResources(fence);
+        }
+
+        let (elapsed, off_slot) = self.data.ring_wait_elapsed(job.counter);
+        let timeout = msecs_to_jiffies(JOB_TIMEOUT_MS);
+        if elapsed >= timeout {
+            let group = &job.job.group;
+            pr_warn!(
+                "job timeout: pid={}, comm={}, seqno={}\n",
+                group.task_pid(),
+                group.task_comm(),
+                job.counter
+            );
+            group.with_locked_inner(|inner| inner.mark_timedout());
+            group.detach_and_terminate();
+            return match self.data.signal_unpushed_fence(fence, ETIMEDOUT) {
+                Ok(()) => SubmitResult::Submitted,
+                Err(fence) => SubmitResult::NoResources(fence),
+            };
+        }
+
+        // The rebind retries the submit.
+        if off_slot {
+            return SubmitResult::NoResources(fence);
+        }
+        SubmitResult::NoResourcesFor(fence, timeout - elapsed)
+    }
 }
 
 /// Requests an `EXTRACT_EVENT` from CS `cs_id` of CSG slot `csg_id`, unless
@@ -1128,7 +1203,7 @@ impl QueueOps for TyrQueueOps {
         }
         if let Err(err) = space {
             if matches!(err, RingBufferError::Full) {
-                return Ok(SubmitResult::NoResources(fence));
+                return Ok(self.wait_ring_space(job, fence));
             }
             return Ok(self.fail_queue(job.job, fence, err));
         }
@@ -1403,6 +1478,7 @@ impl Queue {
                     credit_stopped: false,
                 }),
                 head_clock <- new_spinlock!(None),
+                ring_clock <- new_spinlock!(None),
             }),
             GFP_KERNEL,
         )?;
