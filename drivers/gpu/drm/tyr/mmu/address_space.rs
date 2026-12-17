@@ -950,6 +950,22 @@ impl AsSlotManager {
         self.evict(&vm.as_seat, &mut ())
     }
 
+    /// Evicts a user VM from its hardware slot when no bound group still
+    /// references it, or disables its address space in place while keeping the
+    /// slot reserved when active users remain. Fails while the slot is stuck.
+    pub(super) fn deactivate_user_vm(&mut self, vm: &VmAsData) -> Result {
+        if *vm.as_active_users.access(self) > 0 {
+            self.disable_vm(vm)?;
+            // `disable_vm` skips a slot already marked faulty, which may still be
+            // stuck.
+            return match self.resident_slot(&vm.as_seat) {
+                Some(slot) => self.as_wait_ready(slot.into()),
+                None => Ok(()),
+            };
+        }
+        self.evict(&vm.as_seat, &mut ())
+    }
+
     /// Releases a VM's slot binding without touching the hardware. The caller
     /// guarantees the slot is no longer programmed.
     pub(super) fn release_vm(&mut self, vm: &VmAsData) {

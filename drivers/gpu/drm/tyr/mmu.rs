@@ -206,6 +206,15 @@ impl Mmu {
         self.as_manager.lock().deactivate_vm(vm)
     }
 
+    /// Evicts a user VM from its AS slot if no bound group still references
+    /// it, or disables the address space in place while keeping the slot
+    /// reserved.
+    pub(crate) fn deactivate_user_vm(&self, vm: &VmAsData) -> Result {
+        let _op = vm.lock_ops();
+        let _hw = self.begin_hw_access();
+        self.as_manager.lock().deactivate_user_vm(vm)
+    }
+
     /// Disables an unusable VM's address space, keeping its AS slot bound.
     ///
     /// The caller holds the VM's op lock and a `begin_hw_access()` guard.

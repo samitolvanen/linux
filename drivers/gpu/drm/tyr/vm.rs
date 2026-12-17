@@ -237,6 +237,7 @@ impl Pool {
 
         vm.mark_unusable();
         if vm.as_slot().is_some() {
+            TyrDrmDeviceData::schedule_tick(&ARef::from(tdev));
             tdev.flush_tick();
             tdev.wait_unbind_halt();
         }
@@ -1352,7 +1353,12 @@ impl Vm {
         let unmapped = self.exec.unmap_all().inspect_err(|e| {
             pr_err!("Failed to unmap range in kill(): {:?}\n", e);
         });
-        let _ = self.exec.deactivate().inspect_err(|e| {
+        let deactivated = if self.exec.fw {
+            self.exec.deactivate()
+        } else {
+            self.exec.deactivate_user()
+        };
+        let _ = deactivated.inspect_err(|e| {
             pr_err!("Failed to deactivate VM: {:?}\n", e);
         });
         if unmapped.is_err() {
@@ -1618,6 +1624,12 @@ impl VmExec {
         self.mmu.deactivate_vm(&self.as_data).inspect_err(|e| {
             pr_err!("Failed to deactivate VM: {:?}\n", e);
         })
+    }
+
+    /// Deactivate a user VM, keeping its AS slot reserved while bound groups
+    /// still use it.
+    fn deactivate_user(&self) -> Result {
+        self.mmu.deactivate_user_vm(&self.as_data)
     }
 
     /// Executes a virtual memory operation.
