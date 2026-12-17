@@ -90,14 +90,14 @@ enum ResetState {
     Idle = 0,
     /// A reset request is recorded and waiting to be claimed by the worker.
     Pending = 1,
-    /// Worker has claimed the request and is resetting hardware, or is
-    /// restarting the scheduler with another reset requested.
+    /// Worker or resume has claimed the request and is resetting the hardware,
+    /// or another reset was requested while `Restarting`.
     InProgress = 2,
     /// Teardown has started and no new reset request may start.
     ShuttingDown = 3,
-    /// Worker has reset the hardware and is restarting the scheduler, or
-    /// resume is reloading the firmware for a claimed request. A request
-    /// recorded now returns the state to `InProgress`.
+    /// The claimed reset is rebooting or reloading the firmware, or the worker
+    /// is restarting the scheduler. A request recorded now returns the state
+    /// to `InProgress`.
     Restarting = 4,
 }
 
@@ -324,8 +324,9 @@ impl Controller {
 
         tdev.cancel_fw_ping();
         let parked = tick::pre_reset(&tdev);
-        let reset_result = run_hw_reset(&tdev, self.pdev.as_ref(), &self.iomem, &self.gate);
-        self.begin_restart();
+        let reset_result = run_hw_reset(&tdev, self.pdev.as_ref(), &self.iomem, &self.gate, || {
+            self.begin_restart()
+        });
 
         // Latched before the sweep below, so a concurrent group create
         // cannot slip past both.
@@ -366,12 +367,13 @@ impl Controller {
 ///
 /// The firmware reboot is attempted even when the soft reset reports a
 /// failure, since only the combined outcome decides whether the cycle
-/// failed.
+/// failed. `before_reboot` runs between the two.
 pub(crate) fn run_hw_reset(
     tdev: &TyrDrmDevice,
     dev: &Device,
     iomem: &Devres<IoMem>,
     gate: &HwGate,
+    before_reboot: impl FnOnce(),
 ) -> Result {
     tdev.fw.pre_reset(tdev);
     mmu::pre_reset(tdev, iomem);
@@ -395,6 +397,8 @@ pub(crate) fn run_hw_reset(
 
     // Reopen before fw.post_reset reactivates the MCU VM through the gate.
     drop(hw);
+
+    before_reboot();
 
     let reboot_result = tdev.fw.post_reset(tdev);
     if let Err(e) = &reboot_result {
