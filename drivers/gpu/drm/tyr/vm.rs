@@ -1558,9 +1558,18 @@ impl VmExec {
 
     /// Marks the VM unusable, returning whether it was usable before.
     ///
-    /// Unlike `declare_unusable`, does not disable the address space.
+    /// Schedules a tick if a user VM was usable before. Unlike
+    /// `declare_unusable`, does not disable the address space.
     pub(crate) fn mark_unusable(&self) -> bool {
-        !self.unusable.xchg(true, Relaxed)
+        let was_usable = !self.unusable.xchg(true, Relaxed);
+        if was_usable {
+            // No group of an unusable VM can run, so this tick schedules the
+            // termination of the VM's groups. The firmware VM has no hand-off.
+            if let Some(handoff) = &self.handoff {
+                TyrDrmDeviceData::schedule_tick(handoff.keep());
+            }
+        }
+        was_usable
     }
 
     /// Marks the VM unusable after a failed update and disables its address

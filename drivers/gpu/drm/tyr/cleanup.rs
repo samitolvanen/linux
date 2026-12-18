@@ -166,6 +166,11 @@ impl<T: Send + 'static, K: Send + 'static> Handoff<T, K> {
         Ok(Self(work))
     }
 
+    /// Returns the `keep` passed to `new`.
+    pub(crate) fn keep(&self) -> &K {
+        &self.0.keep
+    }
+
     /// Runs `f(value)` on the cleanup workqueue, then drops `keep`.
     ///
     /// Must not be called before the module has created the `Registration`.
