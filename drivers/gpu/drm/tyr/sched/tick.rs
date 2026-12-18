@@ -1104,6 +1104,10 @@ impl<'a> Tick<'a> {
                 (slot_data.group.clone(), slot_data.group.can_run())
             };
 
+            if group.vm.update_failed() {
+                group.set_unfinished_queues_fatal();
+            }
+
             if let Err(e) = csg_slot_manager.evict_forced(&group.csg_seat, context) {
                 pr_err!("evict {} failed: {}\n", csg_idx.get(), e.to_errno());
                 if ret.is_ok() {

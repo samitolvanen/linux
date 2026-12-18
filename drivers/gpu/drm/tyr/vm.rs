@@ -84,6 +84,7 @@ use kernel::{
         aref::ARef,
         atomic::{
             Atomic,
+            AtomicType,
             Relaxed, //
         },
         Arc,
@@ -240,7 +241,7 @@ impl Pool {
         // clear has finished binding when `as_slot()` is read.
         {
             let _op = vm.as_data.lock_ops();
-            vm.mark_unusable();
+            vm.mark_unusable(VmState::Destroyed);
         }
         // No group of an unusable VM can run, so this tick takes the VM's
         // groups off the scheduler and off their CSG slots and schedules their
@@ -813,7 +814,7 @@ impl GpuVmData {
         } else {
             span.start.min(region.start)..span.end.max(region.end)
         };
-        context.vm.mark_unusable();
+        context.vm.mark_unusable(VmState::UpdateFailed);
         context.vm.disable_as();
     }
 
@@ -968,6 +969,23 @@ fn kernel_va_window(gpu_info: &GpuInfo, user_va_range: u64) -> Result<Range<u64>
     Ok(kernel_va_start..full_va_range)
 }
 
+/// Whether a VM can be used, and what made it unusable first.
+#[derive(Clone, Copy, PartialEq, Eq)]
+#[repr(i32)]
+enum VmState {
+    Usable,
+    /// A VM_BIND or page-table update failed.
+    UpdateFailed,
+    /// The VM was destroyed.
+    Destroyed,
+}
+
+// SAFETY: `VmState` and `i32` have the same size and alignment, and `VmState`
+// is round-trip transmutable to `i32`.
+unsafe impl AtomicType for VmState {
+    type Repr = i32;
+}
+
 /// GPU virtual address space.
 ///
 /// Each VM can be mapped into a hardware address space slot.
@@ -992,8 +1010,9 @@ pub(crate) struct VmExec {
     /// Wrapped in `ManuallyDrop` so `Drop` can move this reference into
     /// the cleanup workqueue hand-off rather than dropping it inline.
     gpuvm: ManuallyDrop<ARef<GpuVm<GpuVmData>>>,
-    /// Whether the VM can no longer service user requests.
-    unusable: Atomic<bool>,
+    /// Whether the VM can still service user requests, and what made it
+    /// unusable first.
+    state: Atomic<VmState>,
     /// Whether this is the firmware VM.
     fw: bool,
     /// VA range for this VM.
@@ -1220,7 +1239,7 @@ impl Vm {
                 mmu: mmu.into(),
                 gpuvm: ManuallyDrop::new(gpuvm),
                 gpuvm_unique <- new_mutex!(Some(gpuvm_unique)),
-                unusable: Atomic::new(false),
+                state: Atomic::new(VmState::Usable),
                 fw,
                 va_range: total_range,
                 handoff,
@@ -1352,7 +1371,7 @@ impl Vm {
     /// Kills the VM by releasing its heap pool, deactivating it, and
     /// unmapping all regions.
     pub(crate) fn kill(&self) {
-        self.exec.mark_unusable();
+        self.exec.mark_unusable(VmState::Destroyed);
 
         let previous = {
             let mut guard = self.heap_pool.lock();
@@ -1553,15 +1572,21 @@ impl VmExec {
     }
 
     pub(crate) fn is_unusable(&self) -> bool {
-        self.unusable.load(Relaxed)
+        self.state.load(Relaxed) != VmState::Usable
     }
 
-    /// Marks the VM unusable, returning whether it was usable before.
+    /// Returns whether a failed update made the VM unusable.
+    pub(crate) fn update_failed(&self) -> bool {
+        self.state.load(Relaxed) == VmState::UpdateFailed
+    }
+
+    /// Moves a usable VM to the unusable state `state`, returning whether it
+    /// was usable before.
     ///
     /// Schedules a tick if a user VM was usable before. Unlike
     /// `declare_unusable`, does not disable the address space.
-    pub(crate) fn mark_unusable(&self) -> bool {
-        let was_usable = !self.unusable.xchg(true, Relaxed);
+    fn mark_unusable(&self, state: VmState) -> bool {
+        let was_usable = self.state.cmpxchg(VmState::Usable, state, Relaxed).is_ok();
         if was_usable {
             // No group of an unusable VM can run, so this tick schedules the
             // termination of the VM's groups. The firmware VM has no hand-off.
@@ -1575,7 +1600,7 @@ impl VmExec {
     /// Marks the VM unusable after a failed update and disables its address
     /// space.
     fn declare_unusable(&self) {
-        if self.mark_unusable() {
+        if self.mark_unusable(VmState::UpdateFailed) {
             let _op = self.as_data.lock_ops();
             let _hw = self.mmu.begin_hw_access();
             self.disable_as();
@@ -1686,7 +1711,7 @@ impl VmExec {
         };
 
         if result.is_err() && pt_upd.mutated && !self.fw {
-            self.mark_unusable();
+            self.mark_unusable(VmState::UpdateFailed);
             self.disable_as();
         }
 

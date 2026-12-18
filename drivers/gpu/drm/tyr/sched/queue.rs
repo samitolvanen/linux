@@ -747,6 +747,18 @@ impl QueueData {
         pending.vec.iter().skip(head).any(|e| e.fence.is_some())
     }
 
+    /// Returns whether a job pushed to the ring completes only past
+    /// `syncobj_seqno`.
+    pub(super) fn has_unfinished_job(&self, syncobj_seqno: u64) -> bool {
+        let pending = self.pending_submit_fences.lock();
+        let head = pending.head;
+        pending
+            .vec
+            .iter()
+            .skip(head)
+            .any(|e| e.fence.is_some() && e.done_seqno > syncobj_seqno)
+    }
+
     /// Signals `fence`, which was never pushed, with `err`. Hands it back
     /// instead while an older pending fence is live.
     fn signal_unpushed_fence(

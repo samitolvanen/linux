@@ -654,6 +654,27 @@ impl Group {
         }
     }
 
+    /// Marks fatal every queue with an unfinished job on its ring, unless the
+    /// group has a terminal reason already.
+    ///
+    /// A group without a terminal reason must be halted, so that no job
+    /// finishes after the check.
+    pub(crate) fn set_unfinished_queues_fatal(&self) {
+        let mut inner = self.inner.lock();
+        if inner.fatal {
+            return;
+        }
+
+        for (cs_id, queue) in self.indexed_queues() {
+            let finished = self
+                .read_syncobj(cs_id.get())
+                .is_ok_and(|syncobj| !queue.has_unfinished_job(syncobj.seqno));
+            if !finished {
+                inner.set_queue_fatal(cs_id);
+            }
+        }
+    }
+
     pub(crate) fn status(&self) -> GroupStatus {
         let inner = self.inner.lock();
         GroupStatus {
