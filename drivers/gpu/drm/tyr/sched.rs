@@ -1457,9 +1457,10 @@ impl Scheduler {
     /// `Group::eval_syncwait` takes the per-VM gpuvm mutex and may
     /// `GFP_KERNEL`-vmap a foreign BO, both of which would close a
     /// lockdep cycle through `dma_fence_map` if the scheduler mutex
-    /// were held. Evaluation errors unblock the queue, and only the first
-    /// one is logged. Allocation failure on the results vector drops the
-    /// remaining candidates. The periodic tick will revisit.
+    /// were held. Evaluation errors unblock the queue. Only the first error
+    /// on a group that can still run is logged. Allocation failure on the
+    /// results vector drops the remaining candidates. The periodic tick will
+    /// revisit.
     pub(crate) fn evaluate_syncwait_candidates(
         dev: &Device<Bound>,
         snapshot: KVec<SyncwaitCandidate>,
@@ -1476,7 +1477,11 @@ impl Scheduler {
                     Ok(true) => unblocked |= 1u32 << cs_id,
                     Ok(false) => {}
                     Err(e) => {
-                        pr_warn_once!("eval_syncwait failed: {}\n", e.to_errno());
+                        // Teardown makes the group unable to run before it
+                        // unmaps the sync object.
+                        if candidate.group.can_run() {
+                            pr_warn_once!("eval_syncwait failed: {}\n", e.to_errno());
+                        }
                         unblocked |= 1u32 << cs_id;
                     }
                 }
@@ -1511,7 +1516,8 @@ impl Scheduler {
     /// groups that another path (e.g. destroy) removed between the
     /// snapshot and apply phases.
     /// Unblocking a queue of a resident group marks devfreq busy and takes
-    /// the scheduler runtime-PM reference.
+    /// the scheduler runtime-PM reference. A group that can no longer run
+    /// leaves the wait list with its queues still blocked.
     ///
     /// Caller must not drop `results` before releasing the scheduler
     /// mutex.
@@ -1550,6 +1556,10 @@ impl Scheduler {
                     };
 
                     let (unblocked, move_to_runnable) = result.group.with_locked_inner(|inner| {
+                        if !inner.can_run() || result.group.vm.is_unusable() {
+                            // Only take the group off the wait list.
+                            return (true, false);
+                        }
                         let was_idle = inner.is_idle();
                         let cleared = result.unblocked & inner.blocked_queues();
                         for cs_id in QueueIdx::iter_mask(result.unblocked) {
