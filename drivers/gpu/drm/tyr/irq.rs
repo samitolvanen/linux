@@ -38,7 +38,7 @@ pub(crate) trait TyrIrqTrait: Sync + 'static {
     fn read_raw_status(&self, dev: &Device<Bound>) -> u32;
     fn clear_status(&self, dev: &Device<Bound>, status: u32);
     fn mask(&self) -> u32;
-    fn handle(&self, tdev: &TyrDrmDevice, status: u32);
+    fn handle(&self, dev: &Device<Bound>, tdev: &TyrDrmDevice, status: u32);
 }
 
 #[pin_data]
@@ -109,7 +109,7 @@ impl<T: TyrIrqTrait> ThreadedHandler for TyrIrq<T> {
             }
 
             self.irq.clear_status(dev, raw_status);
-            self.irq.handle(&self.tdev, raw_status);
+            self.irq.handle(dev, &self.tdev, raw_status);
             ret = IrqReturn::Handled;
         }
 

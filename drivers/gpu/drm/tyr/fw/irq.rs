@@ -177,7 +177,7 @@ impl TyrIrqTrait for JobIrq {
             .into_raw()
     }
 
-    fn handle(&self, tdev: &TyrDrmDevice, status: u32) {
+    fn handle(&self, _dev: &Device<Bound>, tdev: &TyrDrmDevice, status: u32) {
         self.state.handle(status);
 
         if JOB_IRQ_RAWSTAT::from_raw(status).glb() {

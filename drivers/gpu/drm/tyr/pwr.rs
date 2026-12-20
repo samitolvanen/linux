@@ -154,7 +154,7 @@ impl TyrIrqTrait for PwrIrq {
         self.mask
     }
 
-    fn handle(&self, tdev: &TyrDrmDevice, status: u32) {
+    fn handle(&self, _dev: &Device<Bound>, tdev: &TyrDrmDevice, status: u32) {
         let status = PWR_IRQ_STATUS::from_raw(status);
 
         if status.command_not_allowed() {

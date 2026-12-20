@@ -32,15 +32,16 @@ use crate::{
     irq::{TyrIrq, TyrIrqTrait},
     mmu::{
         address_space::ValidAs,
-        faults::decode_faults, //
+        faults::{
+            decode_faults,
+            FaultRegs, //
+        }, //
     },
     regs::{
         mmu_control,
         MAX_AS, //
     },
 };
-
-const PAGE_FAULT_BITS: u16 = ((1u32 << MAX_AS) - 1) as u16;
 
 /// Live `IRQ_MASK` value for the page-fault sources, one bit per hardware
 /// AS slot.
@@ -175,23 +176,20 @@ impl TyrIrqTrait for MmuIrq {
             .unwrap_or_default()
     }
 
-    fn clear_status(&self, dev: &Device<Bound>, status: u32) {
-        if let Ok(io) = self.iomem.access(dev) {
-            io.write_reg(mmu_control::IRQ_CLEAR::from_raw(status));
-        }
-    }
+    // `handle` clears the faults under the AS slot manager lock. It must
+    // clear every bit of `status` still latched and unmasked, or the loop in
+    // `handle_threaded` does not end.
+    fn clear_status(&self, _dev: &Device<Bound>, _status: u32) {}
 
     fn mask(&self) -> u32 {
         self.fault_mask.get()
     }
 
-    fn handle(&self, tdev: &TyrDrmDevice, status: u32) {
-        let fault_bits = status & u32::from(PAGE_FAULT_BITS);
-        if fault_bits == 0 {
+    fn handle(&self, dev: &Device<Bound>, tdev: &TyrDrmDevice, status: u32) {
+        let Ok(io) = self.iomem.access(dev) else {
             return;
-        }
-
-        let _ = decode_faults(fault_bits, &self.iomem);
+        };
+        let mut faults = [const { None }; MAX_AS];
         let mut mcu_vm_fault = false;
 
         // Flag the faulting AS slots and tear their MMU programming
@@ -199,6 +197,18 @@ impl TyrIrqTrait for MmuIrq {
         // accesses to those VMs fault immediately instead of generating
         // a fault storm while the scheduler evicts the owning groups.
         let mut as_manager = tdev.mmu.as_manager.lock();
+
+        // Slots are masked and unmasked under this lock, and unmasking a slot
+        // clears its old fault, so a bit left here belongs to the current VM.
+        let raw_status = io.read(mmu_control::IRQ_RAWSTAT).into_raw();
+        let fault_bits = status & raw_status & self.fault_mask.get();
+        for (as_idx, fault) in (0..MAX_AS).zip(faults.iter_mut()) {
+            if fault_bits & (1u32 << as_idx) != 0 {
+                *fault = FaultRegs::read(io, as_idx);
+            }
+        }
+        io.write_reg(mmu_control::IRQ_CLEAR::from_raw(fault_bits));
+
         for as_idx in 0..MAX_AS {
             if fault_bits & (1u32 << as_idx) == 0 {
                 continue;
@@ -215,6 +225,8 @@ impl TyrIrqTrait for MmuIrq {
             }
         }
         drop(as_manager);
+
+        decode_faults(&faults);
 
         if mcu_vm_fault {
             tdev.reset.schedule();

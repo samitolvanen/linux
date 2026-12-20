@@ -7,7 +7,7 @@
 //! path report faults without forcing the top-level MMU or driver code to know
 //! the raw register layout.
 
-use kernel::{c_str, devres::Devres, io::register::Array, io::Io, prelude::*, str::CStr};
+use kernel::{c_str, io::register::Array, io::Io, prelude::*, str::CStr};
 
 use crate::{
     driver::IoMem,
@@ -89,28 +89,36 @@ fn access_type_name(fault_status: u32) -> &'static str {
     }
 }
 
-pub(super) fn decode_faults(status: u32, iomem: &Devres<IoMem>) -> Result {
-    let faulted = status | (status >> 16);
+/// Values of the fault registers of an AS slot.
+pub(super) struct FaultRegs {
+    status: u32,
+    addr: u64,
+}
 
-    for as_index in 0..MAX_AS {
-        if faulted & (1u32 << as_index) == 0 {
+impl FaultRegs {
+    /// Reads the fault registers of AS slot `as_index`. The caller holds the AS
+    /// slot manager lock, so that the faulting VM keeps the slot.
+    pub(super) fn read(io: &IoMem, as_index: usize) -> Option<Self> {
+        let status = io.read(mmu_as_control::FAULTSTATUS::try_at(as_index)?);
+        let addr_lo = io.read(mmu_as_control::FAULTADDRESS_LO::try_at(as_index)?);
+        let addr_hi = io.read(mmu_as_control::FAULTADDRESS_HI::try_at(as_index)?);
+
+        Some(Self {
+            status: status.into_raw(),
+            addr: u64::from(addr_lo.into_raw()) | (u64::from(addr_hi.into_raw()) << 32),
+        })
+    }
+}
+
+pub(super) fn decode_faults(faults: &[Option<FaultRegs>; MAX_AS]) {
+    for (as_index, fault) in faults.iter().enumerate() {
+        let &Some(FaultRegs {
+            status: fault_status_raw,
+            addr,
+        }) = fault
+        else {
             continue;
-        }
-
-        let fault_status_reg = mmu_as_control::FAULTSTATUS::try_at(as_index).ok_or(EINVAL)?;
-        let fault_addr_lo_reg = mmu_as_control::FAULTADDRESS_LO::try_at(as_index).ok_or(EINVAL)?;
-        let fault_addr_hi_reg = mmu_as_control::FAULTADDRESS_HI::try_at(as_index).ok_or(EINVAL)?;
-
-        // Drop the IO guard before doing anything that may sleep.
-        let (fault_status_raw, addr_lo, addr_hi) = {
-            let io = iomem.try_access().ok_or(EINVAL)?;
-            (
-                io.read(fault_status_reg).into_raw(),
-                io.read(fault_addr_lo_reg).into_raw(),
-                io.read(fault_addr_hi_reg).into_raw(),
-            )
         };
-        let addr = u64::from(addr_lo) | (u64::from(addr_hi) << 32);
 
         let exception_type = fault_status_raw & 0xff;
         let access_type = (fault_status_raw >> 8) & 0x3;
@@ -140,6 +148,4 @@ pub(super) fn decode_faults(status: u32, iomem: &Devres<IoMem>) -> Result {
             source_id,
         );
     }
-
-    Ok(())
 }

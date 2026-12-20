@@ -124,7 +124,7 @@ impl TyrIrqTrait for GpuIrq {
         self.mask
     }
 
-    fn handle(&self, _tdev: &TyrDrmDevice, status: u32) {
+    fn handle(&self, _dev: &Device<Bound>, _tdev: &TyrDrmDevice, status: u32) {
         let status_reg = gpu_control::GPU_IRQ_STATUS::from_raw(status);
 
         if status_reg.gpu_fault() || status_reg.gpu_protected_fault() {
