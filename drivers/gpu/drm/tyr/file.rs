@@ -890,10 +890,14 @@ impl TyrDrmFileData {
     }
 
     pub(crate) fn group_get_state(
-        _ddev: &TyrDrmDevice,
+        ddev: &TyrDrmDevice,
         groupgetstate: &mut uapi::drm_panthor_group_get_state,
         file: &TyrDrmFile,
     ) -> Result<u32> {
+        if ddev.is_unusable() {
+            return Err(ENODEV);
+        }
+
         file.inner().group_pool().get_group_state(groupgetstate)?;
 
         Ok(0)
