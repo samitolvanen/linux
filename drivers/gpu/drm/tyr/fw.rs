@@ -78,8 +78,12 @@ use crate::{
         KernelBoOwner,
         KernelBoVaAlloc, //
     },
-    gpu::GpuInfo,
+    gpu::{
+        GpuInfo,
+        HwOps, //
+    },
     mmu::{
+        self,
         address_space::VmAsData,
         Mmu, //
     },
@@ -467,7 +471,7 @@ impl Firmware {
         Ok(sections)
     }
 
-    /// Sets up the global interface and activates the MCU VM.
+    /// Sets up the global interface.
     #[inline(never)]
     fn build_firmware(
         pdev: &platform::Device,
@@ -480,8 +484,6 @@ impl Firmware {
         let shared_section = Self::find_shared_section(&sections)?;
         let global_iface =
             GlobalInterface::new(pdev, iomem.clone(), shared_section, gpu_info, &irq_state)?;
-
-        vm.activate()?;
 
         let vm = vm.clone();
         let firmware = Arc::pin_init(
@@ -500,12 +502,24 @@ impl Firmware {
         Ok(firmware)
     }
 
+    /// Activates the MCU VM at probe.
+    ///
+    /// The MCU never ran, so nothing walks the page table. A failure powers
+    /// off the L2 and releases the slot, so that the sections can be unmapped.
+    fn activate_vm(&self, dev: &Device<Bound>, hw_ops: HwOps, mmu: &Mmu) -> Result {
+        self.vm.activate().inspect_err(|_| {
+            let _ = hw_ops.l2_power_off(dev, &self.iomem);
+            mmu::unbind(mmu);
+        })
+    }
+
     /// Load firmware and map sections into MCU VM.
     pub(crate) fn new(
         pdev: &platform::Device,
         iomem: Arc<Devres<IoMem>>,
         ddev: &TyrDrmDevice<Uninit>,
         mmu: ArcBorrow<'_, Mmu>,
+        hw_ops: HwOps,
         gpu_info: &GpuInfo,
         coherent: bool,
     ) -> Result<Arc<Firmware>> {
@@ -524,8 +538,14 @@ impl Firmware {
         // SAFETY: `new` is only called from probe, so the device is bound.
         let dev = unsafe { pdev.as_ref().as_bound() };
 
+        // The VM is activated last, so that an earlier failure unmaps the
+        // sections while no address space is live.
         let result = Self::load_sections(dev, ddev, &vm, coherent, parsed_sections)
-            .and_then(|sections| Self::build_firmware(pdev, iomem, &vm, gpu_info, sections));
+            .and_then(|sections| Self::build_firmware(pdev, iomem, &vm, gpu_info, sections))
+            .and_then(|fw| {
+                fw.activate_vm(dev, hw_ops, &mmu)?;
+                Ok(fw)
+            });
 
         if result.is_err() {
             vm.kill();

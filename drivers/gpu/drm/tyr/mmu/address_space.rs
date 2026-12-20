@@ -72,6 +72,7 @@ use crate::{
     },
     reset::ResetHandle,
     slot::{
+        ActivateError,
         Seat,
         SlotOperations, //
     },
@@ -339,8 +340,8 @@ pub(crate) struct AddressSpaceManager {
     locked_region: KBox<[Option<Range<u64>>; MAX_AS]>,
 
     /// Whether hardware AS slot N was unprogrammed for a faulted or
-    /// unusable VM while its slot binding was kept. Cleared when the slot
-    /// is programmed again.
+    /// unusable VM, or its activation timed out, while its slot binding
+    /// was kept. Cleared when the slot is programmed again.
     faulty: [bool; MAX_AS],
 
     /// Whether hardware AS slot N stopped completing commands. A command
@@ -375,7 +376,7 @@ impl SlotOperations for AddressSpaceManager {
         slot_idx: usize,
         slot_data: &Self::SlotData,
         _ctx: &mut Self::Context,
-    ) -> Result {
+    ) -> Result<(), ActivateError> {
         let as_config = slot_data.as_config()?;
         self.as_enable(slot_idx, &as_config)
     }
@@ -559,12 +560,16 @@ impl AddressSpaceManager {
     /// Enables an AS slot with the provided configuration.
     ///
     /// Returns an error if the slot is invalid or stuck, or if register writes/commands fail.
-    fn as_enable(&mut self, as_nr: usize, as_config: &AddressSpaceConfig) -> Result {
+    fn as_enable(
+        &mut self,
+        as_nr: usize,
+        as_config: &AddressSpaceConfig,
+    ) -> Result<(), ActivateError> {
         let slot = self.validate_as_slot(as_nr)?;
         self.check_powered()?;
 
         if self.stuck[slot.get()] {
-            return Err(ETIMEDOUT);
+            return Err(ETIMEDOUT.into());
         }
 
         let dev = self.dev();
@@ -602,7 +607,11 @@ impl AddressSpaceManager {
             MEMATTR_HI::from_raw((memattr >> 32) as u32),
         );
 
-        self.as_send_cmd_and_wait(as_nr, MmuCommand::Update)?;
+        if let Err(e) = self.as_send_cmd_and_wait(as_nr, MmuCommand::Update) {
+            // The slot may be live, so its faults stay unmasked.
+            self.faulty[slot.get()] = true;
+            return Err(ActivateError::RetainSlot(e));
+        }
         self.faulty[slot.get()] = false;
         self.locked_region[slot.get()] = None;
 
@@ -1023,7 +1032,7 @@ impl AsSlotManager {
     }
 
     /// Returns the AS slot index `vm` is currently assigned to, or `None`
-    /// if the VM has no bound users.
+    /// if the VM is idle or not resident.
     ///
     /// An idle VM reports `None` even though its slot stays programmed
     /// until it is reclaimed.

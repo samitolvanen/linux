@@ -327,7 +327,7 @@ impl TyrPlatformDriverData {
             quiesce_and_suspend(dev, data);
         }
 
-        mmu::unbind(&data.device);
+        mmu::unbind(&data.device.mmu);
         data.device.unbind_dead_mappings();
     }
 }

@@ -237,10 +237,11 @@ impl Mmu {
     }
 
     /// Returns the AS slot index `vm` is currently bound to, or `None`
-    /// if it has no bound users.
+    /// if it is idle or not resident.
     ///
     /// An idle VM reports `None` even though its slot stays programmed
-    /// until it is reclaimed.
+    /// until it is reclaimed. A VM whose activation timed out still reports
+    /// its slot.
     ///
     /// The returned value is a snapshot taken under the AS slot manager
     /// mutex. Callers that act on the slot id must serialize their use
@@ -395,9 +396,10 @@ pub(crate) fn resume(
 }
 
 /// Releases the AS slot bindings kept by failed evictions and the mappings kept
-/// for a failed flush, once the GPU is halted.
-pub(crate) fn unbind(tdev: &TyrDrmDeviceData) {
-    tdev.mmu.as_manager.lock().release_vms();
-    tdev.mmu.flush_owed.store(false, Relaxed);
-    tdev.mmu.release_removed();
+/// for a failed flush, once the GPU is halted. Also releases the binding a
+/// failed firmware VM activation keeps at probe.
+pub(crate) fn unbind(mmu: &Mmu) {
+    mmu.as_manager.lock().release_vms();
+    mmu.flush_owed.store(false, Relaxed);
+    mmu.release_removed();
 }

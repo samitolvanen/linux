@@ -1554,6 +1554,9 @@ impl Deref for Vm {
 
 impl VmExec {
     /// Activate the VM in a hardware address space slot.
+    ///
+    /// A timed-out activation fails but leaves the VM bound to its slot until
+    /// the slot is evicted or released. See `ActivateError::RetainSlot`.
     pub(crate) fn activate(&self) -> Result {
         self.mmu
             .activate_vm(self.as_data.as_arc_borrow(), || self.must_disable_as())
@@ -1564,9 +1567,9 @@ impl VmExec {
 
     /// Returns the AS slot index this VM is currently bound to.
     ///
-    /// Returns `None` while the VM has no bound users, even though an
-    /// idle VM keeps its slot programmed. See `Mmu::vm_as_slot` for the
-    /// stability rules around the returned value.
+    /// Returns `None` while the VM is idle or not resident. An idle VM keeps
+    /// its slot programmed. See `Mmu::vm_as_slot` for the stability rules
+    /// around the returned value.
     pub(crate) fn as_slot(&self) -> Option<u8> {
         self.mmu.vm_as_slot(&self.as_data)
     }

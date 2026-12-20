@@ -106,6 +106,27 @@ impl Seat {
     }
 }
 
+/// Failure outcome from `SlotOperations::activate`.
+pub(crate) enum ActivateError {
+    /// Activation failed before hardware could reference the slot data.
+    ///
+    /// The slot stays free and the slot data may be dropped.
+    Clean(Error),
+
+    /// Activation failed after programming hardware that may still reference
+    /// the slot data.
+    ///
+    /// The slot manager keeps the slot active and retains its slot data until
+    /// a later eviction or release clears it.
+    RetainSlot(Error),
+}
+
+impl From<Error> for ActivateError {
+    fn from(err: Error) -> Self {
+        Self::Clean(err)
+    }
+}
+
 /// Trait describing the slot-related operations.
 pub(crate) trait SlotOperations {
     /// Implementation-specific data associated with each slot.
@@ -126,7 +147,7 @@ pub(crate) trait SlotOperations {
         _slot_idx: usize,
         _slot_data: &Self::SlotData,
         _ctx: &mut Self::Context,
-    ) -> Result {
+    ) -> Result<(), ActivateError> {
         Ok(())
     }
 
@@ -301,8 +322,14 @@ impl<T: SlotOperations, const MAX_SLOTS: usize> SlotManager<T, MAX_SLOTS> {
         if slot_idx >= MAX_SLOTS {
             return Err(EINVAL);
         }
-        self.manager.activate(slot_idx, &slot_data, ctx)?;
-        self.record_active_slot(slot_idx, locked_seat, slot_data)
+        match self.manager.activate(slot_idx, &slot_data, ctx) {
+            Ok(()) => self.record_active_slot(slot_idx, locked_seat, slot_data),
+            Err(ActivateError::Clean(e)) => Err(e),
+            Err(ActivateError::RetainSlot(e)) => {
+                self.record_active_slot(slot_idx, locked_seat, slot_data)?;
+                Err(e)
+            }
+        }
     }
 
     /// Allocates a slot for the given seat.
@@ -424,6 +451,11 @@ impl<T: SlotOperations, const MAX_SLOTS: usize> SlotManager<T, MAX_SLOTS> {
     ///
     /// Returns [`EBUSY`] if all slots are in use and none can be reclaimed
     /// or the reclaim failed. May also return errors from the callbacks.
+    ///
+    /// If the operations fail with `ActivateError::RetainSlot`, this returns
+    /// the error but leaves the seat bound to the slot with its data. Another
+    /// `activate` would take that seat as resident and succeed without calling
+    /// the operations, so the caller must evict it first.
     pub(crate) fn activate(
         &mut self,
         locked_seat: &LockedSeat<T, MAX_SLOTS>,

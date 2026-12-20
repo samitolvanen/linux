@@ -56,7 +56,10 @@ use crate::{
     },
     gpu::UNPRESERVED_CS_REG_COUNT,
     sched::group::GroupListState,
-    slot::SlotManager, //
+    slot::{
+        ActivateError,
+        SlotManager, //
+    }, //
 };
 
 use group::{
@@ -310,7 +313,7 @@ impl crate::slot::SlotOperations for CsgSlotOps {
         slot_idx: usize,
         slot_data: &Self::SlotData,
         ctx: &mut Self::Context,
-    ) -> Result {
+    ) -> Result<(), ActivateError> {
         let csg_idx = CsgSlotIdx::new(slot_idx).ok_or(EINVAL)?;
         slot_data.group.vm.activate()?;
 

@@ -1032,7 +1032,7 @@ fn halt_failed_probe(dev: &device::Device<Bound>, tdev: &TyrDrmDeviceData) {
     tdev.fw.stop_mcu();
     tdev.mmu.suspend();
     let _ = tdev.hw_ops.l2_power_off(dev, &tdev.iomem);
-    mmu::unbind(tdev);
+    mmu::unbind(&tdev.mmu);
 }
 
 impl TyrPlatformDriverData {
@@ -1105,6 +1105,7 @@ impl TyrPlatformDriverData {
             iomem.clone(),
             &uninit_ddev,
             mmu.as_arc_borrow(),
+            hw_ops,
             &gpu_info,
             coherent,
         )?;
