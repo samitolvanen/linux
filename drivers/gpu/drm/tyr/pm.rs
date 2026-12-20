@@ -252,7 +252,7 @@ fn resume(dev: &platform::Device<Bound>, slot: Option<&DevfreqSlot>) -> Result {
 
     sched::tick::resume(tdev);
 
-    if let Err(e) = devfreq::resume(slot) {
+    if let Err(e) = devfreq::resume(slot, &tdev.devfreq_data) {
         dev_warn!(bound, "Failed to resume devfreq: {:?}\n", e);
     }
 

@@ -311,9 +311,13 @@ pub(crate) fn suspend(slot: Option<&DevfreqSlot>) -> Result {
     with_devfreq(slot, |devfreq| devfreq.suspend_device())
 }
 
-/// Resumes the devfreq governor after a runtime resume.
-pub(crate) fn resume(slot: Option<&DevfreqSlot>) -> Result {
-    with_devfreq(slot, |devfreq| devfreq.resume_device())
+/// Resets utilization counters and resumes the devfreq governor after
+/// runtime resume.
+pub(crate) fn resume(slot: Option<&DevfreqSlot>, data: &TyrDevfreqData) -> Result {
+    with_devfreq(slot, |devfreq| {
+        data.devfreq_state.lock().reset();
+        devfreq.resume_device()
+    })
 }
 
 /// Returns the core clock rate in Hz, or zero without devfreq or after unbind.
