@@ -388,6 +388,10 @@ impl SlotOperations for AddressSpaceManager {
         _ctx: &mut Self::Context,
     ) -> Result {
         if self.iomem.try_access().is_some() {
+            let slot = self.validate_as_slot(slot_idx)?;
+            self.check_powered()?;
+            // A stuck slot stays bound, so its faults must stay unmasked.
+            self.check_not_stuck(slot)?;
             self.as_disable(slot_idx)?;
         }
         Ok(())
@@ -487,6 +491,16 @@ impl AddressSpaceManager {
         Ok(())
     }
 
+    /// Fails without polling if `slot` is already known to be stuck.
+    fn check_not_stuck(&self, slot: ValidAs) -> Result {
+        if self.stuck[slot.get()] {
+            // A reset in progress absorbs the timeout's request, so ask again once idle.
+            self.reset.schedule_if_idle();
+            return Err(ETIMEDOUT);
+        }
+        Ok(())
+    }
+
     /// Waits for an AS slot to become ready (not active).
     ///
     /// Returns an error if the slot is invalid, if polling times out, or if
@@ -495,11 +509,7 @@ impl AddressSpaceManager {
     fn as_wait_ready(&mut self, as_nr: usize) -> Result {
         let slot = self.validate_as_slot(as_nr)?;
 
-        if self.stuck[slot.get()] {
-            // A reset in progress absorbs the timeout's request, so ask again once idle.
-            self.reset.schedule_if_idle();
-            return Err(ETIMEDOUT);
-        }
+        self.check_not_stuck(slot)?;
 
         let dev = self.dev();
         let io = self.iomem.access(dev)?;

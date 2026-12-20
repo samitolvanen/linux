@@ -385,6 +385,7 @@ pub(crate) fn resume(
         as_manager.resume(release);
         as_manager.release_vm(data.device.fw.vm_as_data());
         if release {
+            data.device.mmu.fault_mask.mask_all(io);
             data.device.mmu.flush_owed.store(false, Relaxed);
         }
     }

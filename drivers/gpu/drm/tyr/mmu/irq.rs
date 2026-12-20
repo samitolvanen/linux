@@ -67,7 +67,7 @@ impl PageFaultMask {
         *self.mask.lock()
     }
 
-    /// Masks every slot, for a reset that left them all unprogrammed.
+    /// Masks every slot, for a reset or power cycle that left them unprogrammed.
     pub(super) fn mask_all(&self, io: &IoMem) {
         let mut mask = self.mask.lock();
 
