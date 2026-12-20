@@ -340,8 +340,8 @@ pub(crate) struct AddressSpaceManager {
     locked_region: KBox<[Option<Range<u64>>; MAX_AS]>,
 
     /// Whether hardware AS slot N was unprogrammed for a faulted or
-    /// unusable VM, or its activation timed out, while its slot binding
-    /// was kept. Cleared when the slot is programmed again.
+    /// unusable VM, or its activation or eviction failed, while its slot
+    /// binding was kept. Cleared when the slot is programmed again.
     faulty: [bool; MAX_AS],
 
     /// Whether hardware AS slot N stopped completing commands. A command
@@ -393,7 +393,10 @@ impl SlotOperations for AddressSpaceManager {
             self.check_powered()?;
             // A stuck slot stays bound, so its faults must stay unmasked.
             self.check_not_stuck(slot)?;
-            self.as_disable(slot_idx)?;
+            if let Err(e) = self.as_disable(slot_idx) {
+                self.faulty[slot.get()] = true;
+                return Err(e);
+            }
         }
         Ok(())
     }
@@ -924,9 +927,9 @@ impl AsSlotManager {
     /// it with the VM's translation table and memory attributes.
     pub(super) fn activate_vm(&mut self, vm: ArcBorrow<'_, VmAsData>) -> Result {
         if *vm.as_active_users.access(self) == 0 {
-            // A slot disabled by the fault handler keeps its binding
-            // but not its hardware programming. Evict so activation
-            // programs the hardware again.
+            // A slot disabled by the fault handler or a failed eviction
+            // keeps its binding but may have lost its hardware programming.
+            // Evict so activation programs the hardware again.
             if let Some(slot) = self.resident_slot(&vm.as_seat) {
                 let slot = self.validate_as_slot(slot.into())?;
                 if self.faulty[slot.get()] {
