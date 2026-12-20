@@ -776,7 +776,8 @@ impl Group {
         }
     }
 
-    /// Cancels every queue in the group.
+    /// Signals the finished jobs of every queue in the group and cancels the
+    /// rest.
     ///
     /// Writes the per-queue terminator syncobj with `status = !0` and
     /// the highest seqno so GPU-side consumers observe the queue as
@@ -793,6 +794,12 @@ impl Group {
             } else {
                 ECANCELED
             };
+
+            // Read the syncobj before the write below publishes the final seqno.
+            match self.read_syncobj(queue_idx.get()) {
+                Ok(syncobj) => queue.complete_submit_fences(self, syncobj.seqno),
+                Err(e) => pr_err!("queue completion drain failed: {}\n", e.to_errno()),
+            }
             queue.cancel(err);
 
             let seqno = queue.next_seqno();
