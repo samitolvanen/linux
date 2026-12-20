@@ -654,6 +654,11 @@ impl Firmware {
         self.unclean_stop.load(Acquire)
     }
 
+    /// Makes the next boot reload the firmware sections.
+    pub(crate) fn require_reload(&self) {
+        self.unclean_stop.store(true, Release);
+    }
+
     /// Halts the MCU unless it is disabled or a reload is required, then stops
     /// it for runtime suspend, releasing the firmware AS slot for resume.
     pub(crate) fn suspend(&self, tdev: &TyrDrmDevice, dev: &Device<Bound>) {

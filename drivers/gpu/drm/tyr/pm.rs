@@ -55,9 +55,8 @@ pub(crate) struct TyrPmOps;
 /// the PM context on both success and failure.
 type PMCallbackResult = Result<Option<Arc<DevfreqSlot>>, (Option<Arc<DevfreqSlot>>, Error)>;
 
-/// Powers the hardware components down for runtime suspend, the reverse
-/// of `resume_hw_components`. Shared by runtime suspend and the
-/// resume-failure unwind. The caller gates the clocks afterward.
+/// Powers the hardware components down, the reverse of
+/// `resume_hw_components`. Leaves the clocks running.
 fn suspend_hw_components(dev: &platform::Device<Bound>, data: Pin<&TyrPlatformDriverData>) {
     let bound = dev.as_ref();
     let tdev = &data.device;
@@ -208,6 +207,8 @@ fn resume(dev: &platform::Device<Bound>, slot: Option<&DevfreqSlot>) -> Result {
                 "Resume failed, retrying with a full firmware reload: {:?}\n",
                 e
             );
+            tdev.fw.require_reload();
+            suspend_hw_components(dev, data);
             resume_hw_components(dev, data, true)
         })
     };
