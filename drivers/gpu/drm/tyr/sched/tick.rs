@@ -1163,6 +1163,7 @@ impl<'a> Tick<'a> {
                     }
                     for (cs_id, _) in group.indexed_queues() {
                         inner.set_queue_fatal(cs_id);
+                        trace::queue_fatal_state(group.handle(), cs_id.get() as u32, true);
                     }
                 });
                 can_run = false;
