@@ -1097,12 +1097,24 @@ impl<'a> Tick<'a> {
                 continue;
             }
 
-            let (group, can_run) = {
+            let (group, mut can_run) = {
                 let Some(slot_data) = csg_slot_manager.slot_data(csg_idx.get()) else {
                     continue;
                 };
                 (slot_data.group.clone(), slot_data.group.can_run())
             };
+
+            if group.vm.as_data.unhandled_fault.load(ordering::Relaxed) {
+                group.with_locked_inner(|inner| {
+                    if inner.has_fatal_queues() {
+                        return;
+                    }
+                    for (cs_id, _) in group.indexed_queues() {
+                        inner.set_queue_fatal(cs_id);
+                    }
+                });
+                can_run = false;
+            }
 
             if group.vm.update_failed() {
                 group.set_unfinished_queues_fatal();
