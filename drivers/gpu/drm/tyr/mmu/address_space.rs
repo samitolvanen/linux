@@ -344,8 +344,13 @@ pub(crate) struct AddressSpaceManager {
     /// binding was kept. Cleared when the slot is programmed again.
     faulty: [bool; MAX_AS],
 
-    /// Whether hardware AS slot N stopped completing commands. A command
-    /// timeout sets it, and a completed reset or a resume clears it.
+    /// Whether hardware AS slot N may still use the page table of its VM. Set
+    /// before the slot is programmed, and cleared once a disable has taken effect.
+    enabled: [bool; MAX_AS],
+
+    /// Whether hardware AS slot N stopped completing commands, or a hung flush
+    /// kept `disable_vm()` from disabling it. A completed reset or a resume
+    /// clears it.
     stuck: [bool; MAX_AS],
 
     /// Whether a cache flush timed out and may still be active. A completed
@@ -432,6 +437,7 @@ impl AddressSpaceManager {
             fault_mask,
             locked_region,
             faulty: [false; MAX_AS],
+            enabled: [false; MAX_AS],
             stuck: [false; MAX_AS],
             flush_stuck: false,
             removed: RemovedVas::default(),
@@ -575,6 +581,7 @@ impl AddressSpaceManager {
             return Err(ETIMEDOUT.into());
         }
 
+        self.enabled[slot.get()] = true;
         let dev = self.dev();
         let io = self.iomem.access(dev)?;
 
@@ -676,6 +683,7 @@ impl AddressSpaceManager {
         );
 
         self.as_send_cmd_and_wait(as_nr, MmuCommand::Update)?;
+        self.enabled[slot.get()] = false;
 
         self.gpu_flush_caches(
             FlushMode::CleanInvalidate,
@@ -978,8 +986,7 @@ impl AsSlotManager {
     pub(super) fn deactivate_user_vm(&mut self, vm: &VmAsData) -> Result {
         if *vm.as_active_users.access(self) > 0 {
             self.disable_vm(vm)?;
-            // `disable_vm` skips a slot already marked faulty, which may still be
-            // stuck.
+            // `disable_vm` does nothing on a repeated call for a stuck slot.
             return match self.resident_slot(&vm.as_seat) {
                 Some(slot) => self.as_wait_ready(slot.into()),
                 None => Ok(()),
@@ -1018,20 +1025,26 @@ impl AsSlotManager {
     /// JASID. Evicting those groups drops the users, after which the
     /// slot is reclaimed through the normal idle path.
     ///
-    /// A no-op if the VM is not resident or its slot is already
-    /// marked faulty.
+    /// A no-op if the VM is not resident or its slot is off, and on a repeated
+    /// call while the slot is stuck.
     pub(super) fn disable_vm(&mut self, vm: &VmAsData) -> Result {
         let Some(slot) = self.resident_slot(&vm.as_seat) else {
             return Ok(());
         };
         let slot = self.validate_as_slot(slot.into())?;
-        if self.faulty[slot.get()] {
+        if !self.enabled[slot.get()] || (self.faulty[slot.get()] && self.stuck[slot.get()]) {
             return Ok(());
         }
         // Set the flag before disabling, so a disable that fails on a
         // wedged address space is not retried on every repeat fault.
         self.faulty[slot.get()] = true;
-        self.as_disable(slot.get())
+        self.as_disable(slot.get()).inspect_err(|&e| {
+            // The end of an update in progress must fail too, or its pages are
+            // freed while the slot is enabled.
+            if e == ETIMEDOUT && self.enabled[slot.get()] {
+                self.stuck[slot.get()] = true;
+            }
+        })
     }
 
     /// Returns the AS slot index `vm` is currently assigned to, or `None`
