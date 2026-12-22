@@ -107,6 +107,11 @@ unsafe impl AtomicType for ResetState {
     type Repr = i32;
 }
 
+/// Resets the worker may run in a row before a tick has to run. With one, a
+/// request made during a firmware reboot could not get its own reset before
+/// a tick binds groups.
+const MAX_RESETS_WITHOUT_TICK: u32 = 2;
+
 /// Internal reset orchestrator that owns the state and work item.
 #[pin_data]
 struct Controller {
@@ -124,8 +129,8 @@ struct Controller {
     /// recorded before that are held back until it is set.
     #[pin]
     ready: Mutex<bool>,
-    /// Set from the end of a runtime resume until the next suspend or
-    /// unbind. The GPU is powered while it is set.
+    /// Set from probe, or from the end of a runtime resume, until the next
+    /// suspend or unbind. The GPU is powered while it is set.
     #[pin]
     resumed: Mutex<bool>,
     /// Gate closed around the reset so VM updates and address-space
@@ -134,6 +139,8 @@ struct Controller {
     /// Whether the worker's last reset queued another one. A claim by the
     /// resume path clears it.
     requeued: Atomic<bool>,
+    /// Resets the worker has run since a tick last scheduled groups.
+    resets_without_tick: Atomic<u32>,
     /// Work item backing async reset processing.
     #[pin]
     work: Work<Controller>,
@@ -162,9 +169,10 @@ impl Controller {
                 ddev <- new_mutex!(None),
                 state: Atomic::new(ResetState::Idle),
                 ready <- new_mutex!(false),
-                resumed <- new_mutex!(false),
+                resumed <- new_mutex!(true),
                 gate,
                 requeued: Atomic::new(false),
+                resets_without_tick: Atomic::new(0),
                 work <- kernel::new_work!("tyr::reset"),
             }),
             GFP_KERNEL,
@@ -187,6 +195,11 @@ impl Controller {
             self.state.load(Relaxed),
             ResetState::InProgress | ResetState::Restarting
         )
+    }
+
+    /// Returns whether a tick has to run before the next reset.
+    fn tick_overdue(&self) -> bool {
+        self.resets_without_tick.load(Relaxed) >= MAX_RESETS_WITHOUT_TICK
     }
 
     /// Records a reset request and returns whether the worker may run it.
@@ -306,6 +319,12 @@ impl Controller {
             return;
         }
 
+        // The last reset queued the overdue tick, and a pending request does
+        // not hold it.
+        if self.tick_overdue() {
+            tdev.flush_tick();
+        }
+
         // The token blocks a suspend when runtime PM can hold a reference. A
         // reset must not run against a powered-off GPU, so a denied token
         // leaves the request pending across the suspend cycle. A device marked
@@ -341,17 +360,19 @@ impl Controller {
             Err(_) => dev_err!(self.pdev.as_ref(), "GPU reset cycle failed.\n"),
         }
 
-        // Let the next reset restart the tick, so no group binds before it.
-        // Requeue only once in a row, so the tick, and with it the job
-        // timeouts, cannot be held off indefinitely.
+        // Requeue only once in a row, so a request in every firmware boot
+        // cannot keep an idle device resetting.
+        self.resets_without_tick.fetch_add(1, Relaxed);
         let requeue = self.finish_restart(!self.requeued.load(Relaxed));
         self.requeued.store(requeue, Relaxed);
+        if reset_result.is_ok() {
+            // Rebind the evicted groups and drain the firmware events that
+            // arrived during the reset. A requeued reset holds the tick, unless
+            // the tick is overdue.
+            tick::resume(&tdev);
+        }
         if requeue {
             tdev.reset.schedule();
-        } else if reset_result.is_ok() {
-            // With the machine back to idle, rebind the evicted groups and
-            // drain the firmware events that arrived during the reset.
-            tick::resume(&tdev);
         }
 
         TyrDrmDeviceData::schedule_dead_mappings(&tdev);
@@ -448,12 +469,31 @@ impl ResetHandle {
 
     /// Returns whether the reset worker is executing a claimed reset.
     ///
-    /// Scheduler workers check this to stay off the CSG slots while the reset
-    /// worker owns them. A merely pending request does not gate them. It can
-    /// stay pending across a whole active period, and the worker stops the
-    /// scheduler itself after claiming the reset.
+    /// A pending request does not count. The tick checks `Self::holds_tick`
+    /// instead.
     pub(crate) fn in_progress(&self) -> bool {
         self.inner.controller.is_in_progress()
+    }
+
+    /// Returns whether the tick must leave the CSG slots alone.
+    ///
+    /// A pending request holds the tick, since the firmware may be dead and
+    /// the reset could then not suspend a group that the tick binds. It does
+    /// not hold an overdue tick, so repeated requests cannot hold off the job
+    /// timeouts indefinitely.
+    pub(crate) fn holds_tick(&self) -> bool {
+        let controller = &self.inner.controller;
+        match controller.state.load(Relaxed) {
+            ResetState::Pending => !controller.tick_overdue(),
+            ResetState::InProgress | ResetState::Restarting => true,
+            ResetState::Idle | ResetState::ShuttingDown => false,
+        }
+    }
+
+    /// Records that a tick schedules groups. A pending request can then hold
+    /// the next tick again.
+    pub(crate) fn note_tick(&self) {
+        self.inner.controller.resets_without_tick.store(0, Relaxed);
     }
 
     /// Returns a handle to the reset hardware-access gate.

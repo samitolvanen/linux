@@ -195,9 +195,9 @@ pub(crate) fn tick_step(tdev: &ARef<TyrDrmDevice>) -> Result {
         return Ok(());
     };
 
-    if tdev.reset.in_progress() {
-        // The reset worker owns the CSG slots. It evicts every group itself
-        // and reissues the tick once the reset completes.
+    if tdev.reset.holds_tick() {
+        // The reset worker owns the CSG slots, or is about to. It evicts every
+        // group itself and reissues the tick once the reset completes.
         return Ok(());
     }
 
@@ -227,6 +227,7 @@ pub(crate) fn tick_step(tdev: &ARef<TyrDrmDevice>) -> Result {
         if tdev.sched_suspended.load(ordering::Relaxed) {
             return Ok(());
         }
+        tdev.reset.note_tick();
         sched.detach_unrunnable_groups(&mut dead_groups, &mut dead_waiting);
         Tick::new(sched, &mut teardown_groups, &mut evicted_groups)
             .tick(tdev)
