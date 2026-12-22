@@ -439,7 +439,7 @@ impl ResetHandle {
             inner: Arc::new(
                 Inner {
                     controller: Controller::new(pdev, iomem)?,
-                    wq: Queue::new_ordered().build(c"tyr-reset-wq")?,
+                    wq: Queue::new_ordered().mem_reclaim().build(c"tyr-reset-wq")?,
                 },
                 GFP_KERNEL,
             )?,
