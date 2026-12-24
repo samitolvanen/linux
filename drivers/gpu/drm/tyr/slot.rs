@@ -104,6 +104,17 @@ impl Seat {
             _ => None,
         }
     }
+
+    /// Get the sequence number of the last activation of this seat.
+    ///
+    /// Every activation takes a new one, even if the seat keeps its slot.
+    /// Returns `None` if the seat is not `Seat::Active`.
+    pub(crate) fn seqno(&self) -> Option<u64> {
+        match self {
+            Self::Active(info) => Some(info.seqno),
+            _ => None,
+        }
+    }
 }
 
 /// Failure outcome from `SlotOperations::activate`.

@@ -52,6 +52,7 @@ use super::{
 
 struct PendingOom {
     csg_id: usize,
+    seat_seqno: u64,
     cs_id: QueueIdx,
     heap_address: u64,
     vt_start: u32,
@@ -197,13 +198,6 @@ fn unflagged_cs_events(csg: &mut CsgInterface, group: &Group, flagged: u32) -> u
     }
 
     events
-}
-
-fn slot_holds(slot_manager: &CsgSlotManager, csg_id: usize, group: &Arc<Group>) -> bool {
-    matches!(
-        slot_manager.slot_data(csg_id),
-        Some(data) if Arc::ptr_eq(&data.group, group)
-    )
 }
 
 impl WorkItem<2> for Group {
@@ -612,7 +606,8 @@ impl Scheduler {
             // of its mask stale, and a pending OOM is handled again when the
             // group runs again.
             let slot_manager = tdev.csg_slot_manager.lock();
-            let Some(slot) = group.csg_seat.access(&slot_manager).slot() else {
+            let seat = group.csg_seat.access(&slot_manager);
+            let (Some(slot), Some(seat_seqno)) = (seat.slot(), seat.seqno()) else {
                 tiler_oom.store(0, Relaxed);
                 return Ok(None);
             };
@@ -642,6 +637,7 @@ impl Scheduler {
 
             return Ok(Some(PendingOom {
                 csg_id,
+                seat_seqno,
                 cs_id,
                 heap_address,
                 vt_start,
@@ -665,40 +661,14 @@ impl Scheduler {
             GrowOutcome::Fatal => return Ok(()),
         };
 
-        // The grow ran with no lock held, so confirm the same group
-        // still owns the slot before writing to its interface.
+        // The grow ran outside the scheduler locks, so the group can be in a
+        // new binding by now, even on the same slot. A CSG seat is never
+        // activated while bound, so its sequence number identifies the binding.
         let owned = {
             let slot_manager = tdev.csg_slot_manager.lock();
-            slot_holds(&slot_manager, oom.csg_id, group)
+            group.csg_seat.access(&slot_manager).seqno() == Some(oom.seat_seqno)
         };
-        let mut stale = !owned;
-        let res = if owned {
-            tdev.fw.with_csg_mut_ring_doorbell(oom.csg_id, |csg| {
-                {
-                    let cs = csg.cs_mut(oom.cs_id.get()).ok_or(EINVAL)?;
-                    let ack = cs.read_output_ack()?.tiler_oom();
-                    let req = cs.read_input_req()?;
-                    let seen = group.tiler_oom_seen.load(Relaxed);
-                    group.tiler_oom_seen.store(seen & !oom.cs_id.bit(), Relaxed);
-                    // The error skips the doorbells.
-                    if req.tiler_oom() == ack {
-                        stale = true;
-                        return Err(ECANCELED);
-                    }
-
-                    cs.write_tiler_heap_raw(new_chunk_va, new_chunk_va);
-                    // Order the heap words before the ack in `CS_REQ`.
-                    dma_wmb();
-                    cs.write_input_req(req.with_tiler_oom(ack));
-                }
-
-                csg.toggle_input_db_req(CsDbMask::from_raw(oom.cs_id.bit()))
-            })
-        } else {
-            Ok(())
-        };
-
-        if stale {
+        if !owned {
             if new_chunk_va != 0 {
                 if let Some(pool) = heap_pool {
                     let _ = pool
@@ -711,6 +681,21 @@ impl Scheduler {
             return Ok(());
         }
 
-        res
+        tdev.fw.with_csg_mut_ring_doorbell(oom.csg_id, |csg| {
+            {
+                let cs = csg.cs_mut(oom.cs_id.get()).ok_or(EINVAL)?;
+                cs.write_tiler_heap_raw(new_chunk_va, new_chunk_va);
+                // Order the heap words before the ack in `CS_REQ`.
+                dma_wmb();
+
+                let ack = cs.read_output_ack()?.tiler_oom();
+                let req = cs.read_input_req()?.with_tiler_oom(ack);
+                let seen = group.tiler_oom_seen.load(Relaxed);
+                group.tiler_oom_seen.store(seen & !oom.cs_id.bit(), Relaxed);
+                cs.write_input_req(req);
+            }
+
+            csg.toggle_input_db_req(CsDbMask::from_raw(oom.cs_id.bit()))
+        })
     }
 }
