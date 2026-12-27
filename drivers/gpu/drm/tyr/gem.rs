@@ -176,6 +176,10 @@ impl gem::DriverObject for BoData {
             return Err(EINVAL);
         }
 
+        if obj.flags & uapi::drm_panthor_bo_flags_DRM_PANTHOR_BO_WB_MMAP != 0 {
+            return Err(EINVAL);
+        }
+
         flush_wc_pages(obj)
     }
 
