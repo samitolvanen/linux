@@ -1031,7 +1031,7 @@ kernel::device_attribute_groups!(TYR_GROUPS, [ProfilingAttr]);
 fn halt_failed_probe(dev: &device::Device<Bound>, tdev: &TyrDrmDeviceData) {
     tdev.fw.stop_mcu();
     tdev.mmu.suspend();
-    let _ = tdev.hw_ops.l2_power_off(dev, &tdev.iomem);
+    tdev.hw_ops.power_off_or_reset(dev, &tdev.iomem);
     mmu::unbind(&tdev.mmu);
 }
 

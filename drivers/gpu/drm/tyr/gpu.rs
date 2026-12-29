@@ -391,6 +391,15 @@ impl HwOps {
         }
     }
 
+    /// Powers off the L2 block after a failed probe, or resets the GPU if that
+    /// fails. A stuck AS slot can walk its page table while the L2 is on. A
+    /// failed reset is only logged.
+    pub(crate) fn power_off_or_reset(self, dev: &Device<Bound>, iomem: &Devres<IoMem>) {
+        if self.l2_power_off(dev, iomem).is_err() {
+            let _ = self.soft_reset(dev, iomem);
+        }
+    }
+
     fn l2_power_on(
         self,
         dev: &Device,

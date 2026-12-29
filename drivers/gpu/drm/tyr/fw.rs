@@ -504,11 +504,10 @@ impl Firmware {
 
     /// Activates the MCU VM at probe.
     ///
-    /// The MCU never ran, so nothing walks the page table. A failure powers
-    /// off the L2 and releases the slot, so that the sections can be unmapped.
+    /// A failure releases the slot, so that the sections can be unmapped.
     fn activate_vm(&self, dev: &Device<Bound>, hw_ops: HwOps, mmu: &Mmu) -> Result {
         self.vm.activate().inspect_err(|_| {
-            let _ = hw_ops.l2_power_off(dev, &self.iomem);
+            hw_ops.power_off_or_reset(dev, &self.iomem);
             mmu::unbind(mmu);
         })
     }
