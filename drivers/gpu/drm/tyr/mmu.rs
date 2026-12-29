@@ -231,6 +231,22 @@ impl Mmu {
         self.as_manager.lock().suspend()
     }
 
+    /// Returns whether a slot or a flush may still be active after `suspend`.
+    pub(crate) fn needs_reset(&self) -> bool {
+        let as_manager = self.as_manager.lock();
+        self.flush_owed.load(Relaxed) || as_manager.needs_reset()
+    }
+
+    /// Releases the slot bindings after a reset, which left no slot programmed.
+    pub(crate) fn release_after_reset(&self, iomem: &Devres<IoMem>) {
+        let mut as_manager = self.as_manager.lock();
+        as_manager.release_vms();
+        if let Some(io) = iomem.try_access() {
+            self.fault_mask.mask_all(&io);
+        }
+        self.flush_owed.store(false, Relaxed);
+    }
+
     /// Returns whether `vm` kept its AS slot across a runtime suspend.
     pub(crate) fn needs_resume_for_update(&self, vm: &VmAsData) -> bool {
         self.as_manager.lock().needs_resume_for_update(vm)
@@ -346,12 +362,7 @@ pub(crate) fn post_reset(tdev: &TyrDrmDeviceData, iomem: &Devres<IoMem>, reset_f
         // take a VM op lock and goes through the AS slot manager directly. A
         // span parked on the closed gate re-checks residency when it resumes,
         // so releasing the binding is enough.
-        let mut as_manager = tdev.mmu.as_manager.lock();
-        as_manager.release_vms();
-        if let Some(io) = iomem.try_access() {
-            tdev.mmu.fault_mask.mask_all(&io);
-        }
-        tdev.mmu.flush_owed.store(false, Relaxed);
+        tdev.mmu.release_after_reset(iomem);
     }
 
     tdev.mmu_irq
@@ -370,10 +381,10 @@ pub(crate) fn suspend(dev: &platform::Device<Bound>, data: Pin<&TyrPlatformDrive
 
 /// Re-enables the MMU IRQ for runtime resume.
 ///
-/// Bindings kept by failed suspend evictions are released after the power
-/// cycle if `release` is set. The caller clears it on an unusable device,
-/// which keeps them as `post_reset` does after a failed reset. The MCU VM's
-/// binding is always released. `Firmware` keeps its page table alive, and
+/// Bindings kept by failed suspend evictions are released if `release` is set.
+/// The caller resets a stuck GPU first, or clears `release` on an unusable
+/// device, which keeps them as `post_reset` does after a failed reset. The MCU
+/// VM's binding is always released. `Firmware` keeps its page table alive, and
 /// the boot reprograms its slot.
 pub(crate) fn resume(
     dev: &platform::Device<Bound>,

@@ -55,6 +55,23 @@ pub(crate) struct TyrPmOps;
 /// the PM context on both success and failure.
 type PMCallbackResult = Result<Option<Arc<DevfreqSlot>>, (Option<Arc<DevfreqSlot>>, Error)>;
 
+/// Soft-resets the GPU and releases the slot bindings if an AS slot or a cache
+/// flush is stuck. Needs no closed `HwGate`, since AS commands fail from
+/// `mmu::suspend` until `mmu::resume`.
+fn reset_if_stuck(dev: &platform::Device<Bound>, data: Pin<&TyrPlatformDriverData>) -> Result {
+    let bound = dev.as_ref();
+    let tdev = &data.device;
+
+    if !tdev.mmu.needs_reset() {
+        return Ok(());
+    }
+
+    tdev.fw.require_reload();
+    tdev.hw_ops.soft_reset(bound, &tdev.iomem)?;
+    tdev.mmu.release_after_reset(&tdev.iomem);
+    Ok(())
+}
+
 /// Powers the hardware components down, the reverse of
 /// `resume_hw_components`. Leaves the clocks running.
 fn suspend_hw_components(dev: &platform::Device<Bound>, data: Pin<&TyrPlatformDriverData>) {
@@ -67,7 +84,12 @@ fn suspend_hw_components(dev: &platform::Device<Bound>, data: Pin<&TyrPlatformDr
     // user slots while still clocked so teardown hits no gated MMIO.
     mmu::suspend(dev, data);
 
-    if gpu::suspend(dev, data).is_ok() && tdev.mmu.flush_owed.xchg(false, ordering::Relaxed) {
+    if gpu::suspend(dev, data).is_err() {
+        // A stuck slot can still reach memory while the L2 is on.
+        if reset_if_stuck(dev, data).is_ok() {
+            TyrDrmDeviceData::schedule_dead_mappings(tdev);
+        }
+    } else if tdev.mmu.flush_owed.xchg(false, ordering::Relaxed) {
         TyrDrmDeviceData::schedule_dead_mappings(tdev);
     }
 }
@@ -80,9 +102,16 @@ fn resume_hw_components(
     reload: bool,
 ) -> Result {
     let tdev = &data.device;
+    let usable = !tdev.is_unusable();
+
+    // Anything stuck has requested a reset or a reload, so a fast resume has
+    // nothing to check.
+    if reload && usable {
+        reset_if_stuck(dev, data)?;
+    }
 
     gpu::resume(dev, data)?;
-    mmu::resume(dev, data, !tdev.is_unusable())?;
+    mmu::resume(dev, data, usable)?;
     if reload {
         tdev.fw.reload(tdev)
     } else {

@@ -374,7 +374,7 @@ impl HwOps {
         }
     }
 
-    fn soft_reset(self, dev: &Device, iomem: &Devres<IoMem>) -> Result {
+    pub(crate) fn soft_reset(self, dev: &Device, iomem: &Devres<IoMem>) -> Result {
         match self {
             Self::V10 => soft_reset(dev, iomem),
             Self::V14 { .. } => pwr::reset_soft(dev, iomem),

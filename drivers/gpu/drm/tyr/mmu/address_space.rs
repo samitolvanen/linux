@@ -345,7 +345,8 @@ pub(crate) struct AddressSpaceManager {
     faulty: [bool; MAX_AS],
 
     /// Whether hardware AS slot N may still use the page table of its VM. Set
-    /// before the slot is programmed, and cleared once a disable has taken effect.
+    /// before the slot is programmed, and cleared once a disable has taken effect
+    /// or every slot is released.
     enabled: [bool; MAX_AS],
 
     /// Whether hardware AS slot N stopped completing commands, or a hung flush
@@ -1002,9 +1003,11 @@ impl AsSlotManager {
         self.release(&vm.as_seat);
     }
 
-    /// Releases every slot binding and clears the stuck flags without touching
-    /// the hardware. The caller guarantees no slot is programmed.
+    /// Releases every slot binding and clears the enabled and stuck flags
+    /// without touching the hardware. The caller guarantees that the GPU no
+    /// longer uses any slot.
     pub(super) fn release_vms(&mut self) {
+        self.enabled = [false; MAX_AS];
         self.stuck = [false; MAX_AS];
         self.flush_stuck = false;
         for slot_idx in 0..self.slot_count() {
@@ -1067,9 +1070,8 @@ impl AsSlotManager {
             let Some(vm) = self.slot_data(slot_idx).cloned() else {
                 continue;
             };
-            // The power cycle clears the slot. Reset the count so the next
-            // `activate_vm` reprograms it instead of treating the VM as still
-            // bound.
+            // Reset the count so the next `activate_vm` reprograms the slot
+            // instead of treating the VM as still bound.
             *vm.as_active_users.access_mut(self) = 0;
             if let Err(e) = self.evict(&vm.as_seat, &mut ()) {
                 pr_err!(
@@ -1080,6 +1082,11 @@ impl AsSlotManager {
             }
         }
         self.suspended = true;
+    }
+
+    /// Returns whether a slot or a flush may still be active after `suspend`.
+    pub(super) fn needs_reset(&self) -> bool {
+        self.flush_stuck || self.enabled.contains(&true)
     }
 
     /// Accepts AS commands again and clears the stuck flags, releasing every
