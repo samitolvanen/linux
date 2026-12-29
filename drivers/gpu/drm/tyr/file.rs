@@ -528,7 +528,7 @@ impl TyrDrmFileData {
     }
 
     pub(crate) fn vm_bind(
-        ddev: &TyrDrmDevice,
+        _ddev: &TyrDrmDevice,
         vmbind: &mut uapi::drm_panthor_vm_bind,
         file: &TyrDrmFile,
     ) -> Result<u32> {
@@ -539,7 +539,7 @@ impl TyrDrmFileData {
         }
 
         if vmbind.flags & async_flag != 0 {
-            return Self::vm_bind_async(ddev, vmbind, file);
+            return Self::vm_bind_async(vmbind, file);
         }
 
         let vm = file
@@ -571,8 +571,6 @@ impl TyrDrmFileData {
             stride.checked_mul(count).ok_or(EINVAL)?,
         )
         .reader();
-
-        let mut awake = None;
 
         for i in 0..count {
             let res: Result = (|| {
@@ -610,10 +608,6 @@ impl TyrDrmFileData {
                             return Err(EINVAL);
                         }
 
-                        if awake.is_none() {
-                            awake = Some(ddev.resume_for_vm_update(&vm.as_data)?);
-                        }
-
                         vm.map_bo_range(
                             &bo,
                             op.0.bo_offset,
@@ -630,10 +624,6 @@ impl TyrDrmFileData {
 
                         if op.0.flags & !(type_mask as u32) != 0 {
                             Err(EINVAL)?;
-                        }
-
-                        if awake.is_none() {
-                            awake = Some(ddev.resume_for_vm_update(&vm.as_data)?);
                         }
 
                         vm.unmap_range(op.0.va, op.0.size, GFP_KERNEL_ACCOUNT)?;
@@ -653,11 +643,7 @@ impl TyrDrmFileData {
         Ok(0)
     }
 
-    fn vm_bind_async(
-        ddev: &TyrDrmDevice,
-        vmbind: &mut uapi::drm_panthor_vm_bind,
-        file: &TyrDrmFile,
-    ) -> Result<u32> {
+    fn vm_bind_async(vmbind: &mut uapi::drm_panthor_vm_bind, file: &TyrDrmFile) -> Result<u32> {
         let vm = file
             .inner()
             .vm_pool()
@@ -687,17 +673,14 @@ impl TyrDrmFileData {
         )
         .reader();
 
-        // Validate every op before allocating job arrays or waking the GPU.
-        // Grow lazily so an invalid op or inflated `count` fails without a
-        // `count`-sized upfront allocation.
+        // Validate every op before allocating job arrays. Grow lazily so an
+        // invalid op or inflated `count` fails without a `count`-sized upfront
+        // allocation.
         let mut validated = KVVec::new();
-        let mut has_vm_update = false;
         for _ in 0..count {
             let op: VmBindOp = reader.read()?;
             read_padding_zero(&mut reader, stride - min_size)?;
-            let op = op.validate_async(file, &vm)?;
-            has_vm_update |= op.has_vm_update();
-            validated.push(op, GFP_KERNEL | __GFP_NOWARN)?;
+            validated.push(op.validate_async(file, &vm)?, GFP_KERNEL | __GFP_NOWARN)?;
         }
 
         // Declared before `ctx` so it flushes after the uncommitted jobs drop.
@@ -718,12 +701,6 @@ impl TyrDrmFileData {
         }
 
         ctx.collect_signal_ops()?;
-
-        let _awake = if has_vm_update {
-            ddev.resume_for_vm_update(&vm.as_data)?
-        } else {
-            None
-        };
 
         let _bind_lock = vm.lock_binds();
 
@@ -1083,10 +1060,6 @@ impl AsyncBindOp {
             AsyncBindKind::Empty { bo } => bo.clone(),
             AsyncBindKind::Unmap { .. } => None,
         }
-    }
-
-    fn has_vm_update(&self) -> bool {
-        !matches!(self.kind, AsyncBindKind::Empty { .. })
     }
 
     fn into_job(self, vm: &vm::Vm) -> Result<(vm::VmBindJob, KVVec<deps::SyncOp>)> {

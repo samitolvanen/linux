@@ -826,12 +826,10 @@ impl Drop for KernelBo {
     }
 }
 
-/// Unmaps a `KernelBo` from the hand-off, resuming the device first if the
-/// VM kept its AS slot across a runtime suspend. Firmware sections must not
-/// resume, since they drop while the device data is not live.
+/// Unmaps a `KernelBo` from the hand-off, and retries later if the VM's
+/// address space is stuck.
 fn kernel_bo_unmap_deferred(mut captures: KernelBoCleanup) {
     let tdev = ARef::from(captures.bo.dev());
-    let _awake = tdev.resume_for_vm_update(&captures.vm.as_data).ok();
     match captures.unmap() {
         Ok(()) => {}
         Err(e) if mmu::update_blocked(e) => {
