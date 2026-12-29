@@ -1,11 +1,18 @@
 // SPDX-License-Identifier: GPL-2.0 or MIT
 
-//! Blocking hardware-access gate for the GPU reset cycle.
+//! Blocking hardware-access gate for GPU resets and the power-down.
 //!
-//! `HwGate` serializes reset-sensitive hardware access against the reset
-//! worker. A reader holds a bounded read section around the MMIO the reset
-//! wipes. The reset worker closes the gate, drains the in-flight readers, owns
-//! the hardware for the reset, then reopens it.
+//! `HwGate` serializes reset-sensitive hardware access against GPU resets and
+//! the power-down. A reader holds a bounded read section around the MMIO they
+//! cut off. The closer closes the gate, drains the in-flight readers, owns the
+//! hardware, then reopens it.
+//!
+//! # Closers
+//!
+//! `closed` is a single flag, so two closers must not overlap. The closers are
+//! the reset worker, the runtime PM callbacks and unbind. No callback can run
+//! during the unbind halt. Suspend and unbind flush or stop the worker first,
+//! and it claims no reset until the device has resumed.
 //!
 //! # Ordering
 //!
@@ -17,13 +24,12 @@
 //! # Locking
 //!
 //! A reader takes the gate outside the address-space manager lock, so a
-//! parked reader holds no lock the reset worker needs.
+//! parked reader holds no lock a closer needs.
 //!
 //! # Blocking rules
 //!
-//! A reader may park from a dma-fence signalling section because the gate is
-//! only ever closed by a reset (the reset worker, or the resume path
-//! completing a latched reset), which never waits on VM_BIND fences. Every
+//! A reader may park from a dma-fence signalling section because no closer
+//! waits on a fence or allocates memory while the gate is closed. Every
 //! hardware wait in a read section has a poll timeout, so the drain returns.
 
 use kernel::{
@@ -42,18 +48,19 @@ use kernel::{
     },
 };
 
-/// Gate coordinating reset-sensitive hardware access with the reset worker.
+/// Gate coordinating reset-sensitive hardware access with the closers.
 ///
 /// # Invariants
 ///
-/// `closed` is true only while a `HwWriteGuard` is live, and a read section is
-/// taken only with `closed` observed false inside the SRCU read section.
+/// At most one `HwWriteGuard` is live, and `closed` is true only while one is.
+/// A read section is taken only with `closed` observed false inside the SRCU
+/// read section.
 #[pin_data]
 pub(crate) struct HwGate {
     /// Drains in-flight read sections at the reset barrier.
     #[pin]
     srcu: Srcu,
-    /// Set while the reset worker owns the hardware.
+    /// Set while a closer owns the hardware.
     closed: Atomic<bool>,
     /// Serializes the reopen against a parking reader. See `read()`.
     #[pin]
@@ -90,21 +97,22 @@ impl HwGate {
         }
     }
 
-    /// Closes the gate and drains in-flight readers for the reset worker.
+    /// Closes the gate and drains in-flight readers. The caller excludes every
+    /// other closer, as the module documentation describes.
     pub(crate) fn close(&self) -> HwWriteGuard<'_> {
-        self.closed.store(true, Relaxed);
+        kernel::warn_on!(self.closed.xchg(true, Relaxed));
         self.srcu.synchronize_expedited();
         HwWriteGuard { gate: self }
     }
 }
 
-/// Read section that keeps the reset worker off the hardware while held.
+/// Read section that keeps a closer off the hardware while held.
 #[must_use = "the gate is released when the guard is dropped"]
 pub(crate) struct HwReadGuard<'a> {
     _srcu: srcu::Guard<'a>,
 }
 
-/// Closed gate held by the reset worker. Reopens on drop.
+/// Closed gate. Reopens on drop.
 #[must_use = "the gate stays closed until the guard is dropped"]
 pub(crate) struct HwWriteGuard<'a> {
     gate: &'a HwGate,

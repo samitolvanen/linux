@@ -83,8 +83,8 @@ pub(crate) struct Mmu {
     /// Total number of hardware AS slots reported by the GPU.
     as_slot_count: usize,
 
-    /// Gate serializing reset-sensitive AS operations against the reset
-    /// worker. Shared with the reset controller that closes it.
+    /// Gate serializing reset-sensitive AS operations against resets and the
+    /// power-down. Shared with the reset controller.
     hw_gate: Arc<HwGate>,
 
     /// Live page-fault IRQ mask. The AS manager updates it, and the MMU IRQ
@@ -150,9 +150,9 @@ impl Mmu {
 
     /// Enters a read section on the reset hardware-access gate.
     ///
-    /// Held across reset-sensitive AS MMIO so the reset worker drains it
-    /// before wiping the hardware. Acquired outside the AS manager lock, so a
-    /// caller parked on a closed gate never holds it.
+    /// Held across reset-sensitive AS MMIO so a reset or the power-down drains
+    /// it before stopping the hardware. Acquired outside the AS manager lock,
+    /// so a caller parked on a closed gate never holds it.
     pub(crate) fn begin_hw_access(&self) -> HwReadGuard<'_> {
         self.hw_gate.read()
     }
@@ -226,9 +226,11 @@ impl Mmu {
     ///
     /// Runs with the GPU still clocked and the MCU halted, so the eviction
     /// MMIO completes. A slot whose eviction fails keeps its binding and
-    /// page tables. Takes no VM op lock.
-    pub(crate) fn suspend(&self) {
-        self.as_manager.lock().suspend()
+    /// page tables until `Mmu::release`. Takes no VM op lock.
+    ///
+    /// Returns whether an eviction failed or a flush is owed.
+    pub(crate) fn suspend(&self) -> bool {
+        self.as_manager.lock().suspend() || self.flush_owed.load(Relaxed)
     }
 
     /// Returns whether a slot or a flush may still be active after `suspend`.
@@ -237,14 +239,21 @@ impl Mmu {
         self.flush_owed.load(Relaxed) || as_manager.needs_reset()
     }
 
-    /// Releases the slot bindings after a reset, which left no slot programmed.
-    pub(crate) fn release_after_reset(&self, iomem: &Devres<IoMem>) {
+    /// Releases the slot bindings and ends an owed flush once the GPU is
+    /// stopped. A slot may still be programmed, which `needs_reset` reports.
+    pub(crate) fn release(&self) {
         let mut as_manager = self.as_manager.lock();
         as_manager.release_vms();
+        self.flush_owed.store(false, Relaxed);
+    }
+
+    /// Releases the slot bindings after a reset, which left no slot programmed.
+    pub(crate) fn release_after_reset(&self, iomem: &Devres<IoMem>) {
+        self.as_manager.lock().clear_hw_state();
+        self.release();
         if let Some(io) = iomem.try_access() {
             self.fault_mask.mask_all(&io);
         }
-        self.flush_owed.store(false, Relaxed);
     }
 
     /// Returns whether `vm` kept its AS slot across a runtime suspend.
@@ -334,7 +343,7 @@ impl Mmu {
 }
 
 /// Returns whether a VM update failed with `e` because the VM's address space
-/// is stuck or kept across a suspend. A reset, resume or unbind releases it.
+/// is stuck. A reset, suspend or unbind releases it.
 pub(crate) fn update_blocked(e: Error) -> bool {
     e == EBUSY || e == ETIMEDOUT
 }
@@ -370,37 +379,21 @@ pub(crate) fn post_reset(tdev: &TyrDrmDeviceData, iomem: &Devres<IoMem>, reset_f
 }
 
 /// Releases the resident AS slots and stops the MMU IRQ for runtime
-/// suspend.
-pub(crate) fn suspend(dev: &platform::Device<Bound>, data: Pin<&TyrPlatformDriverData>) {
+/// suspend. Returns the result of `Mmu::suspend`.
+pub(crate) fn suspend(dev: &platform::Device<Bound>, data: Pin<&TyrPlatformDriverData>) -> bool {
     let bound = dev.as_ref();
     let tdev = &data.device;
-    tdev.mmu.suspend();
+    let stuck = tdev.mmu.suspend();
     tdev.mmu_irq
         .quiesce(bound, &tdev.iomem, irq::mmu_irq_disable);
+    stuck
 }
 
-/// Re-enables the MMU IRQ for runtime resume.
-///
-/// Bindings kept by failed suspend evictions are released if `release` is set.
-/// The caller resets a stuck GPU first, or clears `release` on an unusable
-/// device, which keeps them as `post_reset` does after a failed reset. The MCU
-/// VM's binding is always released. `Firmware` keeps its page table alive, and
-/// the boot reprograms its slot.
-pub(crate) fn resume(
-    dev: &platform::Device<Bound>,
-    data: Pin<&TyrPlatformDriverData>,
-    release: bool,
-) -> Result {
+/// Accepts AS commands again and re-enables the MMU IRQ for runtime resume. The
+/// caller resets a stuck GPU first.
+pub(crate) fn resume(dev: &platform::Device<Bound>, data: Pin<&TyrPlatformDriverData>) -> Result {
     let io = data.device.iomem.access(dev.as_ref())?;
-    {
-        let mut as_manager = data.device.mmu.as_manager.lock();
-        as_manager.resume(release);
-        as_manager.release_vm(data.device.fw.vm_as_data());
-        if release {
-            data.device.mmu.fault_mask.mask_all(io);
-            data.device.mmu.flush_owed.store(false, Relaxed);
-        }
-    }
+    data.device.mmu.as_manager.lock().resume();
     data.device.mmu_irq.clear_suspended();
     data.device.mmu.enable_irq(io);
     Ok(())
@@ -410,7 +403,6 @@ pub(crate) fn resume(
 /// for a failed flush, once the GPU is halted. Also releases the binding a
 /// failed firmware VM activation keeps at probe.
 pub(crate) fn unbind(mmu: &Mmu) {
-    mmu.as_manager.lock().release_vms();
-    mmu.flush_owed.store(false, Relaxed);
+    mmu.release();
     mmu.release_removed();
 }

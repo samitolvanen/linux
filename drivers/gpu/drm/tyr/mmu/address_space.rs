@@ -346,7 +346,7 @@ pub(crate) struct AddressSpaceManager {
 
     /// Whether hardware AS slot N may still use the page table of its VM. Set
     /// before the slot is programmed, and cleared once a disable has taken effect
-    /// or every slot is released.
+    /// or the GPU is reset.
     enabled: [bool; MAX_AS],
 
     /// Whether hardware AS slot N stopped completing commands, or a hung flush
@@ -355,7 +355,7 @@ pub(crate) struct AddressSpaceManager {
     stuck: [bool; MAX_AS],
 
     /// Whether a cache flush timed out and may still be active. A completed
-    /// reset, a resume or the flush's late completion clears it.
+    /// reset or the flush's late completion clears it.
     flush_stuck: bool,
 
     /// Mappings of the updates that ended while `Mmu::flush_owed` was set.
@@ -998,18 +998,21 @@ impl AsSlotManager {
 
     /// Releases a VM's slot binding without touching the hardware. The caller
     /// guarantees the slot is no longer programmed.
-    pub(super) fn release_vm(&mut self, vm: &VmAsData) {
+    fn release_vm(&mut self, vm: &VmAsData) {
         *vm.as_active_users.access_mut(self) = 0;
         self.release(&vm.as_seat);
     }
 
-    /// Releases every slot binding and clears the enabled and stuck flags
-    /// without touching the hardware. The caller guarantees that the GPU no
-    /// longer uses any slot.
-    pub(super) fn release_vms(&mut self) {
+    /// Clears the enabled and stuck flags after a reset.
+    pub(super) fn clear_hw_state(&mut self) {
         self.enabled = [false; MAX_AS];
         self.stuck = [false; MAX_AS];
         self.flush_stuck = false;
+    }
+
+    /// Releases every slot binding without touching the hardware. The caller
+    /// guarantees that the GPU no longer uses any slot.
+    pub(super) fn release_vms(&mut self) {
         for slot_idx in 0..self.slot_count() {
             // Clone the VM here because slot_data borrows self and release_vm
             // takes &mut self.
@@ -1064,8 +1067,9 @@ impl AsSlotManager {
     }
 
     /// Evicts every resident VM from its hardware AS slot, then fails AS
-    /// commands until resume.
-    pub(super) fn suspend(&mut self) {
+    /// commands until resume. Returns whether an eviction failed.
+    pub(super) fn suspend(&mut self) -> bool {
+        let mut failed = false;
         for slot_idx in 0..self.slot_count() {
             let Some(vm) = self.slot_data(slot_idx).cloned() else {
                 continue;
@@ -1079,9 +1083,11 @@ impl AsSlotManager {
                     slot_idx,
                     e.to_errno()
                 );
+                failed = true;
             }
         }
         self.suspended = true;
+        failed
     }
 
     /// Returns whether a slot or a flush may still be active after `suspend`.
@@ -1089,15 +1095,10 @@ impl AsSlotManager {
         self.flush_stuck || self.enabled.contains(&true)
     }
 
-    /// Accepts AS commands again and clears the stuck flags, releasing every
-    /// binding if `release` is set.
-    pub(super) fn resume(&mut self, release: bool) {
+    /// Accepts AS commands again and clears the stuck flags.
+    pub(super) fn resume(&mut self) {
         self.suspended = false;
         self.stuck = [false; MAX_AS];
-        self.flush_stuck = false;
-        if release {
-            self.release_vms();
-        }
     }
 
     /// Returns whether `vm` kept its AS slot across a runtime suspend.

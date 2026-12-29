@@ -677,8 +677,8 @@ pub(crate) struct PtUpdateContext<'ctx> {
     /// table. A later failure then leaves the op partly applied.
     mutated: bool,
 
-    /// Held for the whole update, so the reset worker drains it before
-    /// wiping the hardware that the flush on drop polls.
+    /// Held for the whole update, so a reset or the power-down drains it before
+    /// stopping the hardware that the flush on drop polls.
     _hw: HwReadGuard<'ctx>,
 
     /// Serializes this span against hardware residency changes on the VM

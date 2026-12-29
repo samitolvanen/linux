@@ -80,16 +80,25 @@ fn suspend_hw_components(dev: &platform::Device<Bound>, data: Pin<&TyrPlatformDr
 
     tdev.fw.suspend(tdev, bound);
 
+    // A VM update fails on a slot whose eviction failed, so hold the updates
+    // off until the slots are released.
+    let hw_gate = tdev.reset.hw_gate();
+    let gate = hw_gate.close();
+
     // After fw.suspend() frees the firmware's AS slot, drain the idle
     // user slots while still clocked so teardown hits no gated MMIO.
-    mmu::suspend(dev, data);
+    let stuck = mmu::suspend(dev, data);
 
-    if gpu::suspend(dev, data).is_err() {
-        // A stuck slot can still reach memory while the L2 is on.
-        if reset_if_stuck(dev, data).is_ok() {
-            TyrDrmDeviceData::schedule_dead_mappings(tdev);
-        }
-    } else if tdev.mmu.flush_owed.xchg(false, ordering::Relaxed) {
+    // A stuck slot can still reach memory while the L2 is on.
+    let stopped = gpu::suspend(dev, data)
+        .or_else(|_| reset_if_stuck(dev, data))
+        .is_ok();
+    if stopped {
+        tdev.mmu.release();
+    }
+    drop(gate);
+
+    if stopped && stuck {
         TyrDrmDeviceData::schedule_dead_mappings(tdev);
     }
 }
@@ -102,17 +111,14 @@ fn resume_hw_components(
     reload: bool,
 ) -> Result {
     let tdev = &data.device;
-    let usable = !tdev.is_unusable();
 
-    // Anything stuck has requested a reset or a reload, so a fast resume has
-    // nothing to check.
-    if reload && usable {
-        reset_if_stuck(dev, data)?;
-    }
+    // The suspend may have freed the page tables of a slot that is still
+    // programmed, so the L2 must stay off until the GPU is reset.
+    reset_if_stuck(dev, data)?;
 
     gpu::resume(dev, data)?;
-    mmu::resume(dev, data, usable)?;
-    if reload {
+    mmu::resume(dev, data)?;
+    if reload || tdev.fw.needs_reload() {
         tdev.fw.reload(tdev)
     } else {
         tdev.fw.resume(tdev)

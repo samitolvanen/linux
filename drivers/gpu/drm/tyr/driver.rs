@@ -209,7 +209,7 @@ pub(crate) mod work_id {
     pub(crate) const DEAD_MAPPINGS: u64 = 7;
 }
 
-/// Work left by an unmap, retried after a reset, resume or unbind.
+/// Work left by an unmap, retried after a reset, suspend, resume or unbind.
 pub(crate) enum DeadMapping {
     /// The whole VA range of a killed VM.
     Vm(Arc<VmExec>),
