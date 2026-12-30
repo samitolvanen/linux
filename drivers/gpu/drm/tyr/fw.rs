@@ -505,7 +505,7 @@ impl Firmware {
     /// Activates the MCU VM at probe.
     ///
     /// A failure releases the slot, so that the sections can be unmapped.
-    fn activate_vm(&self, dev: &Device<Bound>, hw_ops: HwOps, mmu: &Mmu) -> Result {
+    pub(crate) fn activate_vm(&self, dev: &Device<Bound>, hw_ops: HwOps, mmu: &Mmu) -> Result {
         self.vm.activate().inspect_err(|_| {
             hw_ops.power_off_or_reset(dev, &self.iomem);
             mmu::unbind(mmu);
@@ -518,7 +518,6 @@ impl Firmware {
         iomem: Arc<Devres<IoMem>>,
         ddev: &TyrDrmDevice<Uninit>,
         mmu: ArcBorrow<'_, Mmu>,
-        hw_ops: HwOps,
         gpu_info: &GpuInfo,
         coherent: bool,
     ) -> Result<Arc<Firmware>> {
@@ -537,14 +536,8 @@ impl Firmware {
         // SAFETY: `new` is only called from probe, so the device is bound.
         let dev = unsafe { pdev.as_ref().as_bound() };
 
-        // The VM is activated last, so that an earlier failure unmaps the
-        // sections while no address space is live.
         let result = Self::load_sections(dev, ddev, &vm, coherent, parsed_sections)
-            .and_then(|sections| Self::build_firmware(pdev, iomem, &vm, gpu_info, sections))
-            .and_then(|fw| {
-                fw.activate_vm(dev, hw_ops, &mmu)?;
-                Ok(fw)
-            });
+            .and_then(|sections| Self::build_firmware(pdev, iomem, &vm, gpu_info, sections));
 
         if result.is_err() {
             vm.kill();

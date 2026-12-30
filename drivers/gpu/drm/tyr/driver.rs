@@ -1105,7 +1105,6 @@ impl TyrPlatformDriverData {
             iomem.clone(),
             &uninit_ddev,
             mmu.as_arc_borrow(),
-            hw_ops,
             &gpu_info,
             coherent,
         )?;
@@ -1132,6 +1131,10 @@ impl TyrPlatformDriverData {
         });
 
         let user_mmio = mmap::UserMmio::new()?;
+
+        // Nothing may fail between this and `reg_guard`, or the page tables of a
+        // stuck address space are freed while the GPU can still walk them.
+        firmware.activate_vm(pdev.as_ref(), hw_ops, &mmu)?;
 
         // The clocks move into the data below.
         power_guard.dismiss();
