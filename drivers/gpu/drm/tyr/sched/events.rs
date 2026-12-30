@@ -36,6 +36,7 @@ use crate::{
         CSG_REQ, //
     },
     heap,
+    mmu, //
 };
 
 use super::{
@@ -269,6 +270,7 @@ impl WorkItem<2> for Group {
             let outcome = match grow_result {
                 Ok((va, cookie)) => GrowOutcome::Grown(va, cookie),
                 Err(e) if e == ENOMEM => GrowOutcome::Reclaim,
+                Err(e) if mmu::update_blocked(e) => return,
                 Err(_) => {
                     this.with_locked_inner(|inner| inner.set_queue_fatal(oom.cs_id));
                     TyrDrmDeviceData::schedule_tick(tdev);
