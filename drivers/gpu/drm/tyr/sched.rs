@@ -499,7 +499,8 @@ pub(crate) struct Scheduler {
     /// it, so event ticks cannot push the next one out.
     pub(in crate::sched) last_full_tick_jiffies: u64,
 
-    /// Runtime-PM usage reference held while any resident group has work.
+    /// Runtime-PM usage reference held while any resident group has work, or
+    /// a runnable group waits for the end of an update of its VM.
     pub(in crate::sched) pm_ref: Option<AwakeScope>,
     /// Latched by a failed runtime resume and cleared by a successful one.
     /// While set, the tick releases the usage reference before asking the

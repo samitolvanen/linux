@@ -695,7 +695,8 @@ impl TyrDrmDeviceData {
     ///
     /// Must not be called while holding the scheduler or CSG slot-manager
     /// mutex. The tick worker takes both, so flushing under either would
-    /// deadlock.
+    /// deadlock. A page-table update calls this with `gpuvm_unique` held,
+    /// so the tick must not take that lock.
     pub(crate) fn flush_tick(&self) {
         let _ = workqueue::flush_work::<TyrDrmDevice, TyrDrmDeviceData, { work_id::TICK }>(self);
     }

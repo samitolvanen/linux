@@ -116,7 +116,10 @@ use crate::{
     gpu::GpuInfo,
     heap,
     mmu::{
-        address_space::VmAsData,
+        address_space::{
+            VmAsData,
+            VmOpGuard, //
+        },
         Mmu, //
     },
     pool::Pool as ObjectPool,
@@ -240,7 +243,7 @@ impl Pool {
         // the op lock. With the flag set under that lock, a tick that found it
         // clear has finished binding when `as_slot()` is read.
         {
-            let _op = vm.as_data.lock_ops();
+            let _op = vm.as_data.lock_ops(vm.tdev());
             vm.mark_unusable(VmState::Destroyed);
         }
         // No group of an unusable VM can run, so this tick takes the VM's
@@ -684,7 +687,7 @@ pub(crate) struct PtUpdateContext<'ctx> {
     /// Serializes this span against hardware residency changes on the VM
     /// for its whole life. Declared after `_hw` so the op lock is released
     /// after the gate read, reversing the acquisition order.
-    _op_lock: MutexGuard<'ctx, ()>,
+    _op_lock: VmOpGuard<'ctx>,
 }
 
 impl<'ctx> PtUpdateContext<'ctx> {
@@ -699,7 +702,7 @@ impl<'ctx> PtUpdateContext<'ctx> {
         op_type: PtOpType,
         resources: &'ctx mut VmOpResources,
     ) -> Result<PtUpdateContext<'ctx>> {
-        let _op_lock = vm.as_data.lock_ops();
+        let _op_lock = vm.as_data.lock_ops_for_update(vm.tdev());
         let _hw = vm.mmu.begin_hw_access();
         vm.mmu.start_vm_update(&vm.as_data, &region)?;
         vm.as_data
@@ -1557,12 +1560,29 @@ impl VmExec {
     ///
     /// A timed-out activation fails but leaves the VM bound to its slot until
     /// the slot is evicted or released. See `ActivateError::RetainSlot`.
+    ///
+    /// Only the tick activates a user VM. That fails with `EAGAIN` instead of
+    /// waiting for an update of the VM, whose end schedules a new tick.
     pub(crate) fn activate(&self) -> Result {
         self.mmu
-            .activate_vm(self.as_data.as_arc_borrow(), || self.must_disable_as())
-            .inspect_err(|e| {
-                pr_err!("Failed to activate VM: {:?}\n", e);
+            .activate_vm(self.as_data.as_arc_borrow(), self.fw, || {
+                self.must_disable_as()
             })
+            .inspect_err(|e| {
+                if *e != EAGAIN {
+                    pr_err!("Failed to activate VM: {:?}\n", e);
+                }
+            })
+    }
+
+    /// Returns whether an update of the VM keeps the tick from activating it.
+    pub(crate) fn activation_blocked(&self) -> bool {
+        self.mmu.activation_blocked(&self.as_data)
+    }
+
+    /// Returns the device, or `None` for the firmware VM.
+    fn tdev(&self) -> Option<&ARef<TyrDrmDevice>> {
+        self.handoff.as_ref().map(cleanup::Handoff::keep)
     }
 
     /// Returns the AS slot index this VM is currently bound to.
@@ -1604,7 +1624,7 @@ impl VmExec {
     /// space.
     fn declare_unusable(&self) {
         if self.mark_unusable(VmState::UpdateFailed) {
-            let _op = self.as_data.lock_ops();
+            let _op = self.as_data.lock_ops(self.tdev());
             let _hw = self.mmu.begin_hw_access();
             self.disable_as();
         }
@@ -1677,7 +1697,7 @@ impl VmExec {
     /// Deactivate a user VM, keeping its AS slot reserved while bound groups
     /// still use it.
     fn deactivate_user(&self) -> Result {
-        self.mmu.deactivate_user_vm(&self.as_data)
+        self.mmu.deactivate_user_vm(&self.as_data, self.tdev())
     }
 
     /// Executes a virtual memory operation.

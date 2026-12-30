@@ -578,6 +578,8 @@ pub(in crate::sched) struct AsBudget {
     limit: usize,
     /// Whether a group was refused because no address space was left.
     refused: bool,
+    /// Whether a runnable group was skipped during an update of its VM.
+    vm_updating: bool,
 }
 
 impl AsBudget {
@@ -587,6 +589,7 @@ impl AsBudget {
             vms: [None; MAX_AS],
             limit: limit.min(MAX_AS),
             refused: false,
+            vm_updating: false,
         }
     }
 
@@ -594,6 +597,7 @@ impl AsBudget {
     fn reset(&mut self) {
         self.vms = [None; MAX_AS];
         self.refused = false;
+        self.vm_updating = false;
     }
 
     /// Takes an address space for `vm`, unless an earlier selection already
@@ -737,6 +741,13 @@ impl SchedulingDecision {
             }
 
             let status = group.arc().status();
+
+            // An update of the VM can take long. Its end schedules a new tick.
+            if status.can_run && group.arc().vm.activation_blocked() {
+                as_budget.vm_updating |= prior_state == GroupListState::Runnable;
+                cursor.move_next();
+                continue;
+            }
 
             if !status.can_run || status.csg_id.is_some() || !as_budget.take(&group.arc().vm) {
                 cursor.move_next();
@@ -1336,6 +1347,13 @@ impl<'a> Tick<'a> {
                             },
                             &mut context,
                         ) {
+                            // The VM is being updated. The new tick skips the
+                            // group and can give the slot to another one.
+                            if e == EAGAIN {
+                                self.requeue_pending_bind(pending);
+                                TyrDrmDeviceData::schedule_tick(data);
+                                continue;
+                            }
                             pr_err!("activate (pending) failed: {}\n", e.to_errno());
                             // ETIMEDOUT reaches here from the AS-ready
                             // and cache-flush polls under vm.activate().
@@ -1400,12 +1418,14 @@ impl<'a> Tick<'a> {
 
         if decision.all_idle {
             data.devfreq_data.devfreq_state.lock().mark_idle();
-            self.sched.pm_ref = None;
         } else {
             data.devfreq_data.devfreq_state.lock().mark_busy();
-            if self.sched.pm_ref.is_none() {
-                self.sched.pm_ref = data.sched_pm_get();
-            }
+        }
+        // A runtime suspend would find the waiting group and resume at once.
+        if decision.all_idle && !self.sched.as_budget.vm_updating {
+            self.sched.pm_ref = None;
+        } else if self.sched.pm_ref.is_none() {
+            self.sched.pm_ref = data.sched_pm_get();
         }
 
         self.update_status_and_resched(data, decision);

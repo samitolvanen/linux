@@ -41,8 +41,11 @@ use kernel::{
         aref::ARef,
         atomic::{
             Atomic,
+            AtomicFlag,
+            Full,
             Relaxed, //
         },
+        barrier::smp_mb,
         Arc,
         ArcBorrow,
         LockedBy,
@@ -53,7 +56,11 @@ use kernel::{
 };
 
 use crate::{
-    driver::IoMem,
+    driver::{
+        IoMem,
+        TyrDrmDevice,
+        TyrDrmDeviceData, //
+    },
     mmu::{
         irq::PageFaultMask,
         AsSlotManager,
@@ -149,6 +156,30 @@ struct AddressSpaceConfig {
     memattr: u64,
 }
 
+/// Holds the op lock of a VM.
+#[must_use = "the op lock is released when the guard is dropped"]
+pub(crate) struct VmOpGuard<'a> {
+    _op_lock: MutexGuard<'a, ()>,
+    /// Declared after `_op_lock`, so it drops once the lock is released.
+    _retry: Option<RetryTick<'a>>,
+}
+
+/// Schedules a new tick on drop if a tick found the op lock of the VM taken.
+struct RetryTick<'a> {
+    tick_wanted: &'a AtomicFlag,
+    tdev: &'a ARef<TyrDrmDevice>,
+}
+
+impl Drop for RetryTick<'_> {
+    fn drop(&mut self) {
+        // Pairs with the barrier in `VmAsData::try_lock_ops_for_tick`.
+        smp_mb();
+        if self.tick_wanted.load(Relaxed) {
+            TyrDrmDeviceData::schedule_tick(self.tdev);
+        }
+    }
+}
+
 /// Virtual memory (VM) address space data for GPU MMU operations.
 ///
 /// Contains all resources and information needed by the [`AddressSpaceManager`]
@@ -189,6 +220,10 @@ pub(crate) struct VmAsData {
     /// table that is being modified.
     #[pin]
     op_lock: Mutex<()>,
+
+    /// Set by a tick that found `op_lock` taken. Cleared once the VM is
+    /// activated, or by the next update, which waits for a tick.
+    tick_wanted: AtomicFlag,
 
     /// Provides the memory backing the page tables of this VM.
     pub(crate) pt_allocator: Arc<PtAllocator>,
@@ -233,6 +268,7 @@ impl VmAsData {
             coherent,
             unhandled_fault: Atomic::new(false),
             op_lock <- new_mutex!(()),
+            tick_wanted: AtomicFlag::new(false),
             pt_allocator,
             page_table <- page_table_init,
         }? Error))
@@ -243,8 +279,52 @@ impl VmAsData {
     ///
     /// Lock order `{csg_slot_manager or gpuvm_unique} > vm op_lock >
     /// hw_gate read > as_manager`.
-    pub(crate) fn lock_ops(&self) -> MutexGuard<'_, ()> {
-        self.op_lock.lock()
+    ///
+    /// `tdev` is `None` for the firmware VM, which the tick does not activate.
+    pub(crate) fn lock_ops<'a>(&'a self, tdev: Option<&'a ARef<TyrDrmDevice>>) -> VmOpGuard<'a> {
+        VmOpGuard {
+            _op_lock: self.op_lock.lock(),
+            _retry: tdev.map(|tdev| RetryTick {
+                tick_wanted: &self.tick_wanted,
+                tdev,
+            }),
+        }
+    }
+
+    /// Acquires the op lock for a page-table update, with `gpuvm_unique` held.
+    /// If a tick found the lock taken, waits for a new tick first, so that
+    /// back-to-back updates cannot keep a group off a free CSG slot.
+    ///
+    /// Must not be called in the tick, under the scheduler or CSG slot-manager
+    /// mutex, in memory reclaim, or in work that the tick waits for.
+    pub(crate) fn lock_ops_for_update<'a>(
+        &'a self,
+        tdev: Option<&'a ARef<TyrDrmDevice>>,
+    ) -> VmOpGuard<'a> {
+        if let Some(tdev) = tdev {
+            if self.tick_wanted.xchg(false, Full) {
+                TyrDrmDeviceData::schedule_tick(tdev);
+                tdev.flush_tick();
+            }
+        }
+        self.lock_ops(tdev)
+    }
+
+    /// Acquires the op lock for the tick, which serves every client and must
+    /// not wait for an update of one VM. If this fails, the release of the lock
+    /// schedules a new tick.
+    pub(super) fn try_lock_ops_for_tick(&self) -> Option<VmOpGuard<'_>> {
+        let op_lock = self.op_lock.try_lock().or_else(|| {
+            // Pairs with the barrier in `RetryTick::drop`. Either this attempt
+            // finds the lock released, or its holder finds the flag.
+            let _ = self.tick_wanted.xchg(true, Full);
+            self.op_lock.try_lock()
+        })?;
+
+        Some(VmOpGuard {
+            _op_lock: op_lock,
+            _retry: None,
+        })
     }
 
     /// Computes the hardware configuration for this address space.
@@ -924,6 +1004,11 @@ impl AsSlotManager {
         Ok(true)
     }
 
+    /// Returns whether a group bound to a CSG slot uses the VM.
+    pub(super) fn vm_has_users(&self, vm: &VmAsData) -> bool {
+        *vm.as_active_users.access(self) != 0
+    }
+
     /// Activates a VM by assigning it to a hardware slot.
     ///
     /// Allocates a hardware address space slot for the VM and configures
@@ -941,6 +1026,7 @@ impl AsSlotManager {
             }
             self.activate(&vm.as_seat, vm.into(), &mut ())?;
             vm.unhandled_fault.store(false, Relaxed);
+            vm.tick_wanted.store(false, Relaxed);
         }
         let users = vm.as_active_users.access_mut(self);
         *users = users.checked_add(1).ok_or(EINVAL)?;

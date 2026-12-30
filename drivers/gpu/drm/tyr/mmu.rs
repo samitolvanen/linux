@@ -22,6 +22,7 @@ use kernel::{
     platform,
     prelude::*,
     sync::{
+        aref::ARef,
         atomic::{
             Atomic,
             Relaxed, //
@@ -35,6 +36,7 @@ use kernel::{
 use crate::{
     driver::{
         IoMem,
+        TyrDrmDevice,
         TyrDrmDeviceData,
         TyrPlatformDriverData, //
     },
@@ -168,10 +170,12 @@ impl Mmu {
     /// An extra user on an already-resident VM only bumps the count under the
     /// AS slot manager lock, keeping it off any in-flight page-table update.
     /// Binding a not-resident VM takes the op lock first, then fails with
-    /// `EINVAL` if `refuse` returns true.
+    /// `EINVAL` if `refuse` returns true. Unless `may_wait`, fails with
+    /// `EAGAIN` if the op lock is taken.
     pub(crate) fn activate_vm(
         &self,
         vm: ArcBorrow<'_, VmAsData>,
+        may_wait: bool,
         refuse: impl FnOnce() -> bool,
     ) -> Result {
         // The `.lock()` guard is a condition temporary, so it drops before
@@ -179,12 +183,22 @@ impl Mmu {
         if self.as_manager.lock().bump_resident_vm_users(&vm)? {
             return Ok(());
         }
-        let _op = vm.lock_ops();
+        let _op = if may_wait {
+            vm.lock_ops(None)
+        } else {
+            vm.try_lock_ops_for_tick().ok_or(EAGAIN)?
+        };
         if refuse() {
             return Err(EINVAL);
         }
         let _hw = self.begin_hw_access();
         self.as_manager.lock().activate_vm(vm)
+    }
+
+    /// Returns whether an update of the VM keeps the tick from activating it.
+    pub(crate) fn activation_blocked(&self, vm: &VmAsData) -> bool {
+        let has_users = self.as_manager.lock().vm_has_users(vm);
+        !has_users && vm.try_lock_ops_for_tick().is_none()
     }
 
     /// Flag the VM idle.
@@ -201,7 +215,7 @@ impl Mmu {
     /// The per-VM op lock is taken first so a residency change cannot overlap
     /// an in-flight page-table update on the same VM.
     pub(crate) fn deactivate_vm(&self, vm: &VmAsData) -> Result {
-        let _op = vm.lock_ops();
+        let _op = vm.lock_ops(None);
         let _hw = self.begin_hw_access();
         self.as_manager.lock().deactivate_vm(vm)
     }
@@ -209,8 +223,12 @@ impl Mmu {
     /// Evicts a user VM from its AS slot if no bound group still references
     /// it, or disables the address space in place while keeping the slot
     /// reserved.
-    pub(crate) fn deactivate_user_vm(&self, vm: &VmAsData) -> Result {
-        let _op = vm.lock_ops();
+    pub(crate) fn deactivate_user_vm(
+        &self,
+        vm: &VmAsData,
+        tdev: Option<&ARef<TyrDrmDevice>>,
+    ) -> Result {
+        let _op = vm.lock_ops(tdev);
         let _hw = self.begin_hw_access();
         self.as_manager.lock().deactivate_user_vm(vm)
     }
