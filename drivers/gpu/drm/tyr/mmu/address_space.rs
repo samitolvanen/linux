@@ -350,8 +350,7 @@ pub(crate) struct AddressSpaceManager {
     enabled: [bool; MAX_AS],
 
     /// Whether hardware AS slot N stopped completing commands, or a hung flush
-    /// kept `disable_vm()` from disabling it. A completed reset or a resume
-    /// clears it.
+    /// kept `disable_vm()` from disabling it. A completed reset clears it.
     stuck: [bool; MAX_AS],
 
     /// Whether a cache flush timed out and may still be active. A completed
@@ -1092,12 +1091,11 @@ impl AsSlotManager {
 
     /// Returns whether a slot or a flush may still be active after `suspend`.
     pub(super) fn needs_reset(&self) -> bool {
-        self.flush_stuck || self.enabled.contains(&true)
+        self.flush_stuck || self.enabled.contains(&true) || self.stuck.contains(&true)
     }
 
-    /// Accepts AS commands again and clears the stuck flags.
+    /// Accepts AS commands again.
     pub(super) fn resume(&mut self) {
         self.suspended = false;
-        self.stuck = [false; MAX_AS];
     }
 }
