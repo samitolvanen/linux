@@ -651,6 +651,13 @@ impl Firmware {
         self.unclean_stop.store(true, Release);
     }
 
+    /// Returns whether the MCU may still be running after `suspend`.
+    pub(crate) fn needs_reset(&self, dev: &Device<Bound>) -> bool {
+        self.iomem
+            .access(dev)
+            .is_ok_and(|io| io.read(MCU_STATUS).value() != McuStatus::Disabled)
+    }
+
     /// Halts the MCU unless it is disabled or a reload is required, then stops
     /// it for runtime suspend, releasing the firmware AS slot for resume.
     pub(crate) fn suspend(&self, tdev: &TyrDrmDevice, dev: &Device<Bound>) {

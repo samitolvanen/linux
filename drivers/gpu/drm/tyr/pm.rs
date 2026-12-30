@@ -52,14 +52,14 @@ pub(crate) struct TyrPmOps;
 /// the PM context on both success and failure.
 type PMCallbackResult = Result<Option<Arc<DevfreqSlot>>, (Option<Arc<DevfreqSlot>>, Error)>;
 
-/// Soft-resets the GPU and releases the slot bindings if an AS slot or a cache
-/// flush is stuck. Needs no closed `HwGate`, since AS commands fail from
-/// `mmu::suspend` until `mmu::resume`.
+/// Soft-resets the GPU and releases the slot bindings if the MCU, an AS slot
+/// or a cache flush is stuck. Needs no closed `HwGate`, since AS commands fail
+/// from `mmu::suspend` until `mmu::resume`.
 fn reset_if_stuck(dev: &platform::Device<Bound>, data: Pin<&TyrPlatformDriverData>) -> Result {
     let bound = dev.as_ref();
     let tdev = &data.device;
 
-    if !tdev.mmu.needs_reset() {
+    if !tdev.fw.needs_reset(bound) && !tdev.mmu.needs_reset() {
         return Ok(());
     }
 
