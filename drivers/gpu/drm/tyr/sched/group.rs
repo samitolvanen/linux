@@ -331,6 +331,10 @@ pub(crate) struct Group {
     /// device's `heap_alloc_wq`.
     #[pin]
     tiler_oom_work: Work<Group, 2>,
+    /// Worker that evaluates the sync waits of the group when that needs a
+    /// lock of its client, on the device's `heap_alloc_wq`.
+    #[pin]
+    syncwait_work: Work<Group, 4>,
     /// Worker that drains the queues and drops the reference `term_work`
     /// ran with, on the cleanup workqueue.
     ///
@@ -403,8 +407,8 @@ pub(crate) struct Group {
     ///   which hands it to `release_work` for the drop on the cleanup
     ///   workqueue.
     /// * Platform unbind flushes `heap_alloc_wq` after quiescing the
-    ///   workers that enqueue on it, so no queued `tiler_oom_work`
-    ///   holds an `Arc<Group>` past unbind.
+    ///   workers that enqueue on it, so no queued `tiler_oom_work` or
+    ///   `syncwait_work` holds an `Arc<Group>` past unbind.
     ///
     /// No path waits on the device to release a group, so the cycle does
     /// not pin the device. The last `Arc<Group>` drop can land on the
@@ -569,6 +573,7 @@ impl Group {
                 queues_handoff: Some(queues_handoff),
                 term_work <- new_dma_fence_work!("tyr-group-term"),
                 tiler_oom_work <- new_work!("tyr-group-tiler-oom"),
+                syncwait_work <- new_work!("tyr-group-syncwait"),
                 release_work <- new_work!("tyr-group-release"),
                 links <- ListLinks::new(),
                 tracker <- AtomicTracker::new(),
@@ -756,6 +761,17 @@ impl Group {
             .enqueue::<Arc<Self>, 2>(self.clone());
     }
 
+    /// Schedules the group's sync wait worker.
+    ///
+    /// The queued work holds an `Arc<Group>` reference until the worker
+    /// runs.
+    pub(super) fn schedule_syncwait(self: &Arc<Self>) {
+        let _ = self
+            .tdev
+            .heap_alloc_wq
+            .enqueue::<Arc<Self>, 4>(self.clone());
+    }
+
     /// Parks every queue in the group.
     ///
     /// Must not be called with the scheduler mutex held. Submit takes
@@ -877,6 +893,9 @@ impl Group {
     /// On error the caller unblocks the queue so the group does not stall.
     /// The firmware still evaluates the wait itself.
     ///
+    /// Unless `may_wait`, returns `None` if the evaluation needs a lock that a
+    /// client can hold for long.
+    ///
     /// First-time foreign-BO resolutions are memoized on the
     /// `SyncWait` snapshot via `QueueData::cache_syncwait_bo` so
     /// subsequent re-evaluations skip the gpuvm walk. The cache is
@@ -887,7 +906,12 @@ impl Group {
     ///
     /// Must not be called from a dma-fence signalling section:
     /// the foreign-BO path takes `dma_resv_lock` and `GFP_KERNEL`-vmaps.
-    pub(crate) fn eval_syncwait(&self, dev: &Device<Bound>, queue_idx: usize) -> Result<bool> {
+    pub(crate) fn eval_syncwait(
+        &self,
+        dev: &Device<Bound>,
+        queue_idx: usize,
+        may_wait: bool,
+    ) -> Result<Option<bool>> {
         let queue = self.queues.get(queue_idx).ok_or(EINVAL)?;
         let syncwait = queue.syncwait_snapshot();
 
@@ -909,13 +933,13 @@ impl Group {
                         None => Ok(true),
                     });
             if matches!(still_waiting, Ok(false)) {
-                return Ok(true);
+                return Ok(Some(true));
             }
         }
 
         // A reserved condition leaves the queue blocked until the job times out.
         let Some(condition) = syncwait.condition else {
-            return Ok(false);
+            return Ok(Some(false));
         };
 
         let syncobjs_va = self._syncobjs.kernel_va().ok_or(EINVAL)?;
@@ -933,12 +957,17 @@ impl Group {
             .as_ref()
             .filter(|c| c.gpu_va == syncwait.gpu_va && c.sync64 == syncwait.sync64)
         {
+            if !may_wait && syncs::needs_sync(&cached.bo) {
+                return Ok(None);
+            }
             syncs::sync_seqno_for_cpu(dev, &cached.bo, cached.offset, syncwait.sync64)?;
             if syncwait.sync64 {
                 syncs::SyncObj64b::read_seqno(&cached.bo, cached.offset)?
             } else {
                 u64::from(syncs::SyncObj32b::read_seqno(&cached.bo, cached.offset)?)
             }
+        } else if !may_wait {
+            return Ok(None);
         } else {
             let (bo, bo_offset) = self.vm.get_bo_for_va(syncwait.gpu_va).ok_or(EINVAL)?;
             let mapped_bo = gem::MappedUserBo::new(&bo)?;
@@ -959,7 +988,7 @@ impl Group {
                 mapped_bo.clone(),
                 bo_offset,
             ) {
-                return Ok(false);
+                return Ok(Some(false));
             }
 
             syncs::sync_seqno_for_cpu(dev, &mapped_bo, bo_offset, syncwait.sync64)?;
@@ -980,7 +1009,7 @@ impl Group {
             // fresh gpuvm walk.
             drop(queue.take_syncwait_bo());
         }
-        Ok(satisfied)
+        Ok(Some(satisfied))
     }
 
     fn syncobj_offset(&self, queue_index: usize) -> Result<usize> {
@@ -1208,6 +1237,9 @@ impl_has_work! {
     impl HasWork<Group, 3> for Group {
         self.release_work
     }
+    impl HasWork<Group, 4> for Group {
+        self.syncwait_work
+    }
 }
 
 impl DmaFenceWorkItem<1> for Group {
@@ -1230,6 +1262,18 @@ impl WorkItem<3> for Group {
     fn run(this: Self::Pointer) {
         this.drain_queues();
         drop(this);
+    }
+}
+
+impl WorkItem<4> for Group {
+    type Pointer = Arc<Self>;
+
+    fn run(this: Self::Pointer) {
+        // SAFETY: Only the sync-update worker enqueues this work. Unbind stops
+        // that worker and then flushes `heap_alloc_wq` before the device
+        // unbinds. A failed probe has no groups.
+        let dev = unsafe { this.tdev.as_ref().as_ref().as_bound() };
+        TyrDrmDeviceData::evaluate_syncwaits(&this.tdev, dev, Some(&this));
     }
 }
 

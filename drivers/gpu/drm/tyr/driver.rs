@@ -12,7 +12,8 @@ use kernel::{
     device,
     device::{
         Bound,
-        Core, //
+        Core,
+        Device, //
     },
     devres::{
         self,
@@ -145,6 +146,7 @@ use crate::{
     regs::gpu_control::*,
     reset, //
     sched::{
+        group::Group,
         CsgSlotManager,
         CsgSlotOps,
         Scheduler,
@@ -367,8 +369,9 @@ pub(crate) struct TyrDrmDeviceData {
     /// terminate groups after unbind.
     pub(crate) term_wq: DmaFenceWorkqueue,
 
-    /// Dedicated unbound workqueue for the per-group tiler OOM workers.
-    /// Heap growth allocates with `GFP_KERNEL` and can block in reclaim,
+    /// Dedicated unbound workqueue for the per-group tiler OOM and sync wait
+    /// workers. Heap growth allocates with `GFP_KERNEL` and can block in
+    /// reclaim, and a sync wait worker can wait for a lock of its client,
     /// so these workers get their own queue rather than sharing the
     /// system workqueues.
     pub(crate) heap_alloc_wq: OwnedQueue,
@@ -438,8 +441,9 @@ pub(crate) struct TyrDrmDeviceData {
     /// Group sync-update worker on `system_unbound()`: unblocks queues
     /// whose syncwait is satisfied.
     ///
-    /// Plain Work, not DmaFenceWork: re-evaluating a foreign-BO syncwait
-    /// takes dma_resv_lock and allocates, both forbidden on the signalling path.
+    /// It serves every client, so it must not wait for a lock that one of them
+    /// can hold for long. Plain Work, not DmaFenceWork, since it allocates,
+    /// which is forbidden on the signalling path.
     #[pin]
     sync_upd_work: Work<TyrDrmDevice, { work_id::SYNC_UPD }>,
 
@@ -701,10 +705,10 @@ impl TyrDrmDeviceData {
     /// Both block bounded. Not callable under the scheduler, CSG
     /// slot-manager or per-VM gpuvm mutexes, nor with a BO reservation
     /// lock held, nor from a reclaim worker, nor in a dma-fence
-    /// signalling section. The per-group tiler OOM workers are not
-    /// flushed. They re-check slot ownership and read the acknowledgment
-    /// from the live interface under the scheduler mutex before writing
-    /// to the firmware. A failed heap growth can still queue a fresh
+    /// signalling section. The per-group tiler OOM and sync wait workers
+    /// are not flushed. The former re-check slot ownership and read the
+    /// acknowledgment from the live interface under the scheduler mutex
+    /// before writing to the firmware. Both can still queue a fresh
     /// tick after this returns, so callers gate the tick first.
     pub(crate) fn drain_sched_work(&self) {
         self.flush_tick();
@@ -874,10 +878,7 @@ impl DmaFenceWorkItem<{ work_id::TICK }> for TyrDrmDeviceData {
 impl WorkItem<{ work_id::SYNC_UPD }> for TyrDrmDeviceData {
     type Pointer = ARef<TyrDrmDevice>;
 
-    /// After draining completions, re-evaluate the wait list in three
-    /// phases: snapshot under the scheduler mutex, evaluate without it (so
-    /// gpuvm_unique and dma_resv_lock stay outside the mutex), then apply,
-    /// re-validating against the live wait list before promoting groups.
+    /// Drains the completions, then re-evaluates the wait list.
     fn run(this: Self::Pointer) {
         let tdev = &*this;
 
@@ -889,10 +890,33 @@ impl WorkItem<{ work_id::SYNC_UPD }> for TyrDrmDeviceData {
 
         Scheduler::drain_resident_queue_completions(tdev);
 
+        // SAFETY: `stop_system_work` cancels this worker and shuts its gate
+        // before the device unbinds, both at unbind and on a failed probe.
+        let dev = unsafe { tdev.as_ref().as_bound() };
+        Self::evaluate_syncwaits(&this, dev, None);
+    }
+}
+
+impl TyrDrmDeviceData {
+    /// Re-evaluates the wait list in three phases: snapshot under the
+    /// scheduler mutex, evaluate without it (so gpuvm_unique and dma_resv_lock
+    /// stay outside the mutex), then apply, re-validating against the live wait
+    /// list before promoting groups.
+    ///
+    /// With `only`, evaluates just that group and waits for the locks of its
+    /// client. Otherwise leaves each evaluation that needs such a lock to the
+    /// sync wait worker of the group.
+    pub(crate) fn evaluate_syncwaits(
+        this: &ARef<TyrDrmDevice>,
+        dev: &Device<Bound>,
+        only: Option<&Arc<Group>>,
+    ) {
+        let tdev = &**this;
+
         let (snapshot, waiting) = tdev
             .with_locked_scheduler(|sched| {
                 Ok((
-                    sched.collect_syncwait_candidates(),
+                    sched.collect_syncwait_candidates(only),
                     sched.has_waiting_groups(),
                 ))
             })
@@ -903,10 +927,7 @@ impl WorkItem<{ work_id::SYNC_UPD }> for TyrDrmDeviceData {
             return;
         }
 
-        // SAFETY: `stop_system_work` cancels this worker and shuts its gate
-        // before the device unbinds, both at unbind and on a failed probe.
-        let dev = unsafe { tdev.as_ref().as_bound() };
-        let results = Scheduler::evaluate_syncwait_candidates(dev, snapshot);
+        let results = Scheduler::evaluate_syncwait_candidates(dev, snapshot, only.is_some());
 
         let (tick, poll) = tdev
             .with_locked_scheduler(|sched| {
@@ -916,9 +937,9 @@ impl WorkItem<{ work_id::SYNC_UPD }> for TyrDrmDeviceData {
             .unwrap_or((SubmitTick::None, false));
         drop(results);
 
-        tick.dispatch(&this);
+        tick.dispatch(this);
         if poll {
-            Self::schedule_syncwait_poll(&this);
+            Self::schedule_syncwait_poll(this);
         }
     }
 }
@@ -1356,7 +1377,7 @@ impl platform::Driver for TyrPlatformDriverData {
         // An ioctl in flight can wait for the halt above, so unplug only now.
         let reg = this.drm_registration.lock().take();
         drop(reg);
-        // The workers that enqueue tiler OOM works are drained and their
+        // The workers that enqueue on this queue are drained and their
         // gates reject later runs, so the queue stays empty from here.
         this.device.heap_alloc_wq.flush();
         // Let the queued terminations hand their groups to the cleanup

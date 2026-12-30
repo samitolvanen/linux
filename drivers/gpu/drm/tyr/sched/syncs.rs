@@ -165,6 +165,13 @@ macro_rules! impl_sync_rw {
 impl_sync_rw!(SyncObj32b, u32);
 impl_sync_rw!(SyncObj64b, u64);
 
+/// Returns whether `sync_seqno_for_cpu` does cache maintenance on `mem`.
+pub(super) fn needs_sync(mem: &gem::MappedUserBo) -> bool {
+    let bo = mem.vmap().owner();
+
+    !bo.is_imported() && !bo.map_wc()
+}
+
 /// Makes the GPU's last write to the seqno of the sync object at `offset`
 /// visible to a CPU read through a cached mapping of `mem`.
 /// Does nothing for an imported BO.

@@ -1417,21 +1417,28 @@ impl Scheduler {
     /// Snapshots the wait list under the scheduler mutex.
     ///
     /// Walks `waiting_groups` and records `(Arc<Group>, prio,
-    /// blocked_bitmap)` for every group with at least one blocked
-    /// queue. Allocates with `GFP_NOWAIT` so the caller can hold the
+    /// blocked_bitmap)` for every group, or for the group `only`.
+    /// Allocates with `GFP_NOWAIT` so the caller can hold the
     /// scheduler mutex without recording an `fs_reclaim` edge against
     /// it; allocation failure aborts the walk and the next sync_upd
     /// or periodic tick will revisit.
     ///
     /// Pair with `evaluate_syncwait_candidates` and
     /// `apply_syncwait_results`.
-    pub(crate) fn collect_syncwait_candidates(&mut self) -> KVec<SyncwaitCandidate> {
+    pub(crate) fn collect_syncwait_candidates(
+        &mut self,
+        only: Option<&Arc<Group>>,
+    ) -> KVec<SyncwaitCandidate> {
         let mut snapshot = KVec::new();
 
         for prio in 0..GROUP_PRIORITY_COUNT {
             let mut cursor = self.waiting_groups[prio].cursor_front();
             while let Some(peek) = cursor.peek_next() {
                 let group: Arc<Group> = peek.arc().into();
+                if only.is_some_and(|only| !Arc::ptr_eq(only, &group)) {
+                    cursor.move_next();
+                    continue;
+                }
                 let blocked = group.with_locked_inner(|inner| inner.blocked_queues());
                 if snapshot
                     .push(
@@ -1464,9 +1471,14 @@ impl Scheduler {
     /// on a group that can still run is logged. Allocation failure on the
     /// results vector drops the remaining candidates. The periodic tick will
     /// revisit.
+    ///
+    /// Unless `may_wait`, takes no lock that a client can hold for long. A
+    /// queue whose evaluation needs one stays blocked, and the sync wait
+    /// worker of its group evaluates it.
     pub(crate) fn evaluate_syncwait_candidates(
         dev: &Device<Bound>,
         snapshot: KVec<SyncwaitCandidate>,
+        may_wait: bool,
     ) -> KVec<SyncwaitResult> {
         let mut results = KVec::new();
 
@@ -1476,9 +1488,10 @@ impl Scheduler {
             while tested != 0 {
                 let cs_id = tested.trailing_zeros();
                 tested &= !(1u32 << cs_id);
-                match candidate.group.eval_syncwait(dev, cs_id as usize) {
-                    Ok(true) => unblocked |= 1u32 << cs_id,
-                    Ok(false) => {}
+                match candidate.group.eval_syncwait(dev, cs_id as usize, may_wait) {
+                    Ok(Some(true)) => unblocked |= 1u32 << cs_id,
+                    Ok(Some(false)) => {}
+                    Ok(None) => candidate.group.schedule_syncwait(),
                     Err(e) => {
                         // Teardown makes the group unable to run before it
                         // unmaps the sync object.
