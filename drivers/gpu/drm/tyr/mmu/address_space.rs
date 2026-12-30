@@ -349,8 +349,8 @@ pub(crate) struct AddressSpaceManager {
     /// or the GPU is reset.
     enabled: [bool; MAX_AS],
 
-    /// Whether hardware AS slot N stopped completing commands, or a hung flush
-    /// kept `disable_vm()` from disabling it. A completed reset clears it.
+    /// Whether hardware AS slot N stopped completing commands. A command
+    /// timeout sets it, and a completed reset clears it.
     stuck: [bool; MAX_AS],
 
     /// Whether a cache flush timed out and may still be active. A completed
@@ -635,21 +635,10 @@ impl AddressSpaceManager {
         let slot = self.validate_as_slot(as_nr)?;
         self.check_powered()?;
 
-        {
-            let dev = self.dev();
-            let io = self.iomem.access(dev)?;
-
-            self.fault_mask.mask_slot(io, slot);
-        }
-
-        // Reclaiming a slot mid-update leaves the region lock from
-        // `as_start_update` unbalanced. Release it before the slot is reused.
-        if self.locked_region[slot.get()].is_some() {
-            self.as_end_update(as_nr)?;
-        }
-
         let dev = self.dev();
         let io = self.iomem.access(dev)?;
+
+        self.fault_mask.mask_slot(io, slot);
 
         io.write(
             TRANSTAB_LO::try_at(as_nr).ok_or(EINVAL)?,
@@ -684,6 +673,12 @@ impl AddressSpaceManager {
 
         self.as_send_cmd_and_wait(as_nr, MmuCommand::Update)?;
         self.enabled[slot.get()] = false;
+
+        // Unlock the region of an update in progress only once the slot is
+        // off, or the GPU can walk page tables that the update frees.
+        if self.locked_region[slot.get()].is_some() {
+            return self.as_end_update(as_nr);
+        }
 
         self.gpu_flush_caches(
             FlushMode::CleanInvalidate,
@@ -1043,13 +1038,7 @@ impl AsSlotManager {
         // Set the flag before disabling, so a disable that fails on a
         // wedged address space is not retried on every repeat fault.
         self.faulty[slot.get()] = true;
-        self.as_disable(slot.get()).inspect_err(|&e| {
-            // The end of an update in progress must fail too, or its pages are
-            // freed while the slot is enabled.
-            if e == ETIMEDOUT && self.enabled[slot.get()] {
-                self.stuck[slot.get()] = true;
-            }
-        })
+        self.as_disable(slot.get())
     }
 
     /// Returns the AS slot index `vm` is currently assigned to, or `None`
