@@ -52,16 +52,11 @@ pub(crate) struct TyrPmOps;
 /// the PM context on both success and failure.
 type PMCallbackResult = Result<Option<Arc<DevfreqSlot>>, (Option<Arc<DevfreqSlot>>, Error)>;
 
-/// Soft-resets the GPU and releases the slot bindings if the MCU, an AS slot
-/// or a cache flush is stuck. Needs no closed `HwGate`, since AS commands fail
-/// from `mmu::suspend` until `mmu::resume`.
-fn reset_if_stuck(dev: &platform::Device<Bound>, data: Pin<&TyrPlatformDriverData>) -> Result {
+/// Soft-resets the GPU and releases the slot bindings. Needs no closed
+/// `HwGate`, since AS commands fail from `mmu::suspend` until `mmu::resume`.
+fn reset_gpu(dev: &platform::Device<Bound>, data: Pin<&TyrPlatformDriverData>) -> Result {
     let bound = dev.as_ref();
     let tdev = &data.device;
-
-    if !tdev.fw.needs_reset(bound) && !tdev.mmu.needs_reset() {
-        return Ok(());
-    }
 
     tdev.fw.require_reload();
     tdev.hw_ops.soft_reset(bound, &tdev.iomem)?;
@@ -86,9 +81,10 @@ fn suspend_hw_components(dev: &platform::Device<Bound>, data: Pin<&TyrPlatformDr
     // user slots while still clocked so teardown hits no gated MMIO.
     let stuck = mmu::suspend(dev, data);
 
-    // A stuck slot can still reach memory while the L2 is on.
+    // A stuck slot can still reach memory while the L2 is on, and a hung L2
+    // power-off can make every later resume fail.
     let stopped = gpu::suspend(dev, data)
-        .or_else(|_| reset_if_stuck(dev, data))
+        .or_else(|_| reset_gpu(dev, data))
         .is_ok();
     if stopped {
         tdev.mmu.release();
@@ -111,7 +107,9 @@ fn resume_hw_components(
 
     // The suspend may have freed the page tables of a slot that is still
     // programmed, so the L2 must stay off until the GPU is reset.
-    reset_if_stuck(dev, data)?;
+    if tdev.fw.needs_reset(dev.as_ref()) || tdev.mmu.needs_reset() {
+        reset_gpu(dev, data)?;
+    }
 
     gpu::resume(dev, data)?;
     mmu::resume(dev, data)?;
