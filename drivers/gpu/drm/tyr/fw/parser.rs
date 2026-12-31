@@ -242,13 +242,13 @@ impl<'a> FwParser<'a> {
         let fw_header: FirmwareHeader = match FirmwareHeader::new(&mut self.cursor) {
             Ok(fw_header) => fw_header,
             Err(e) => {
-                pr_err!("Invalid firmware file: {}", e.to_errno());
+                pr_err!("Invalid firmware file: {}\n", e.to_errno());
                 return Err(e);
             }
         };
 
         if fw_header.size > self.cursor.len() as u32 {
-            pr_err!("Firmware image is truncated");
+            pr_err!("Firmware image is truncated\n");
             return Err(EINVAL);
         }
         Ok(fw_header)
@@ -412,7 +412,7 @@ impl<'a> FwParser<'a> {
         }
 
         if section_hdr.section_flags.contains(SectionFlag::Prot) {
-            pr_info!("Firmware protected mode entry not supported, ignoring");
+            pr_info!("Firmware protected mode entry not supported, ignoring\n");
             return Ok(None);
         }
 
@@ -420,7 +420,7 @@ impl<'a> FwParser<'a> {
             && !section_hdr.section_flags.contains(SectionFlag::Shared)
         {
             pr_err!(
-                "Interface at 0x{:x} must be shared",
+                "Interface at 0x{:x} must be shared\n",
                 CSF_MCU_SHARED_REGION_START
             );
             return Err(EINVAL);
@@ -530,7 +530,7 @@ impl FirmwareHeader {
     fn new(cursor: &mut Cursor<'_>) -> Result<Self> {
         let magic = cursor.read_u32()?;
         if magic != Self::FW_BINARY_MAGIC {
-            pr_err!("Invalid firmware magic");
+            pr_err!("Invalid firmware magic\n");
             return Err(EINVAL);
         }
 
@@ -553,7 +553,7 @@ impl FirmwareHeader {
         let size = cursor.read_u32()?;
 
         if padding1 != 0 || padding2 != 0 {
-            pr_err!("Invalid firmware file: header padding is not zero");
+            pr_err!("Invalid firmware file: header padding is not zero\n");
             return Err(EINVAL);
         }
 
