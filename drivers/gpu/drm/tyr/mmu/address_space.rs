@@ -221,8 +221,8 @@ pub(crate) struct VmAsData {
     #[pin]
     op_lock: Mutex<()>,
 
-    /// Set by a tick that found `op_lock` taken. Cleared once the VM is
-    /// activated, or by the next update, which waits for a tick.
+    /// Set by a tick that found `op_lock` taken. Cleared only by
+    /// `lock_ops_for_update`, which waits for a tick.
     tick_wanted: AtomicFlag,
 
     /// Provides the memory backing the page tables of this VM.
@@ -1026,7 +1026,6 @@ impl AsSlotManager {
             }
             self.activate(&vm.as_seat, vm.into(), &mut ())?;
             vm.unhandled_fault.store(false, Relaxed);
-            vm.tick_wanted.store(false, Relaxed);
         }
         let users = vm.as_active_users.access_mut(self);
         *users = users.checked_add(1).ok_or(EINVAL)?;
